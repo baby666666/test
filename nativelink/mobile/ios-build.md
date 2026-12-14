@@ -5,7 +5,7 @@
 路由器后台的“固件与 App 安装包”提供独立的 Android / iOS 目标。日常流程复用已经
 编译过的 NativeLink 定制模板，注入 `router-bootstrap.json` 后重新签名；无需每台
 手机都重新编译核心。普通官方客户端没有本项目自动注册与模式控制逻辑，不能替代
-定制模板。当前交付仍没有声称已经提供实际 APK/IPA 模板或已通过移动端编译。
+定制模板。实际 APK/IPA 模板与编译结果以同批产物和构建报告为准。
 
 模板必须包含 `nativelink-template.json`，其中 `template_protocol` 为
 `nativelink-bootstrap-v1`，`supports_router_ca` 为 true，并记录锁定核心与客户端
@@ -95,6 +95,12 @@ git -C sing-box/clients/apple apply /absolute/path/to/ios.patch
 `.github/patch_go_for_ios.sh`，不会修改系统 Go 安装。之后运行官方 `make lib_install`
 和 `go run ./cmd/internal/build_libbox -target apple -platform ios/arm64`，再将生成的
 `Libbox.xcframework` 放进客户端 checkout，构建、导出 SFI。
+
+也可通过 `--prebuilt-core-dir /absolute/official-ios-core` 复用同一固定提交的官方
+iOS arm64 核心。下载 ZIP 的大小、SHA-256、Actions ID 与内部 framework 布局均
+由 `core_prebuilt.py` 核对；此时跳过核心和 Go 工具链副本构建，仍实际运行 Xcode
+编译 NativeLink 主 App 与 Packet Tunnel Extension。构建报告明确记录核心来自
+官方预编译依赖，不声称在该次构建中重新编译了核心。
 
 ## 自有签名与固定模板身份
 

@@ -41,6 +41,27 @@ python3 mobile/build_mobile_template.py \
 
 每次使用新的输出目录。构建器从输入仓库的固定提交创建全新隔离工作树，重新应用所交付的补丁，并核对客户端递归子模块；调用者目录中的未跟踪文件、忽略文件和其他修改不会成为构建输入。它不修改系统 Go，iOS 的 Go 修正只作用于输出目录中的独立工具链副本。
 
+### 首次模板复用官方核心
+
+本项目只修改客户端，核心保持上方固定提交，因此首次模板也可以复用该提交的官方
+Actions 核心产物。把对应平台的 ZIP 放进独立输入目录，在上述构建命令增加
+`--prebuilt-core-dir /absolute/official-core-inputs`。该目录必须与源码和输出目录互不嵌套。
+
+| 平台 | 官方工作流 | 固定输入 |
+| --- | --- | --- |
+| Android | [run 46639322254](https://github.com/SagerNet/sing-box/actions/runs/46639322254) | `libbox-android-arm.zip`、`libbox-android-arm64.zip`、`libbox-android-386.zip`、`libbox-android-amd64.zip` |
+| iOS | [run 46614806242](https://github.com/SagerNet/sing-box/actions/runs/46614806242) | `libbox-apple-ios-arm64.zip` |
+
+各 ZIP 的 artifact ID、确切字节数和 SHA-256 固定在 `core_prebuilt.py`。下载后必须
+保持这些原始 ZIP 字节；更换版本、重新压缩或内容损坏都会拒绝。Android 通过同一
+核心提交中的官方 `cmd/internal/merge_aar` 合并四架构，并校验共享成员一致；iOS
+要求唯一的 arm64 真机 framework。`TEMPLATE-BUILD.json` 的 `core_dependency`
+记录本次采用源码构建还是官方预编译核心。两种路径都要实际编译定制客户端，产物
+仍需经过后续签名与真机验证。
+
+Actions 产物有保留期限，应自行保存已验证的输入；上游过期后仍可使用不带
+`--prebuilt-core-dir` 的完整源码构建路径，不降低版本或跳过输入校验。
+
 工具链预检可以单独运行：
 
 ```bash

@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 from template_manifest import CLIENTS, CORE, describe, marker, source_tree_digest
+from core_prebuilt import unpack_android, unpack_ios
 
 
 def command(argv: list[str], *, cwd: Path | None = None, env: dict | None = None, capture: bool = False) -> str:
@@ -126,10 +127,18 @@ def fresh_checkouts(source: Path, core_input: Path, app_input: Path, output: Pat
 
 def build(args: argparse.Namespace) -> None:
     source, core, app = (Path(p).resolve(strict=True) for p in (args.source, args.core, args.app))
-    output = Path(args.output).absolute()
+    output = Path(args.output).resolve(strict=False)
     if output.exists() or any(output.is_relative_to(path) for path in (source, core, app)):
         raise ValueError("Use a new output directory outside all source checkouts")
     initial_source = source_tree_digest(source)
+    prebuilt = None
+    if args.prebuilt_core_dir is not None:
+        if args.prebuilt_core_dir.is_symlink():
+            raise ValueError("Prebuilt core inputs must be a real directory")
+        prebuilt = args.prebuilt_core_dir.resolve(strict=True)
+        if not prebuilt.is_dir() or any(prebuilt == path or prebuilt.is_relative_to(path)
+                or path.is_relative_to(prebuilt) for path in (source, core, app, output)):
+            raise ValueError("Keep official core inputs separate from sources and build output")
     output.mkdir(parents=True, mode=0o700)
     core, app = fresh_checkouts(source, core, app, output, args.platform)
     env = dict(os.environ, GOTOOLCHAIN="local", PYTHONDONTWRITEBYTECODE="1")
@@ -139,9 +148,15 @@ def build(args: argparse.Namespace) -> None:
     env["PATH"] = str(output / "go-work/bin") + os.pathsep + env["PATH"]
     suffix = "apk" if args.platform == "android" else "ipa"
     artifact = output / ("NativeLink-" + args.platform + "-template." + suffix)
+    core_report = {"mode": "source", "commit": CORE, "core_compiled_in_this_build": True}
     if args.platform == "android":
-        command(["make", "lib_install"], cwd=core, env=env)
-        command(["go", "run", "./cmd/internal/build_libbox", "-target", "android"], cwd=core, env=env)
+        if prebuilt is not None:
+            libraries, core_report = unpack_android(prebuilt, output / "official-core")
+            command(["go", "run", "./cmd/internal/merge_aar", "-output", str(core / "libbox.aar")]
+                    + [str(p) for p in libraries], cwd=core, env=env)
+        else:
+            command(["make", "lib_install"], cwd=core, env=env)
+            command(["go", "run", "./cmd/internal/build_libbox", "-target", "android"], cwd=core, env=env)
         library = core / "libbox.aar"
         if not library.is_file():
             raise ValueError("Core build did not create libbox.aar")
@@ -161,16 +176,19 @@ def build(args: argparse.Namespace) -> None:
             raise ValueError("Unsafe Gradle output filename")
         shutil.copy2(built / filename, artifact)
     else:
-        # The official iOS Go patch is applied only to an isolated toolchain copy.
-        go_root = command(["go", "env", "GOROOT"], env=env, capture=True)
-        command(["ditto", go_root, str(output / "go-for-ios")])
-        env["GOROOT"] = str(output / "go-for-ios")
-        env["PATH"] = str(output / "go-for-ios/bin") + os.pathsep + env["PATH"]
         env["DISABLE_SWIFTLINT"] = "1"
-        command(["bash", ".github/patch_go_for_ios.sh"], cwd=core, env=env)
-        command(["make", "lib_install"], cwd=core, env=env)
-        command(["go", "run", "./cmd/internal/build_libbox", "-target", "apple", "-platform", "ios/arm64"], cwd=core, env=env)
-        library = core / "Libbox.xcframework"
+        if prebuilt is not None:
+            library, core_report = unpack_ios(prebuilt, output / "official-core")
+        else:
+            # The official iOS Go patch is applied only to an isolated toolchain copy.
+            go_root = command(["go", "env", "GOROOT"], env=env, capture=True)
+            command(["ditto", go_root, str(output / "go-for-ios")])
+            env["GOROOT"] = str(output / "go-for-ios")
+            env["PATH"] = str(output / "go-for-ios/bin") + os.pathsep + env["PATH"]
+            command(["bash", ".github/patch_go_for_ios.sh"], cwd=core, env=env)
+            command(["make", "lib_install"], cwd=core, env=env)
+            command(["go", "run", "./cmd/internal/build_libbox", "-target", "apple", "-platform", "ios/arm64"], cwd=core, env=env)
+            library = core / "Libbox.xcframework"
         if not (library / "Info.plist").is_file():
             raise ValueError("Core build did not create Libbox.xcframework")
         target_library = app / "Libbox.xcframework"
@@ -201,6 +219,7 @@ def build(args: argparse.Namespace) -> None:
     report = {"schema_version": 1, "platform": args.platform, "compiled_template": True,
               "signed_installable_package": False, "device_tested": False,
               "template_sha256": manifest["template_sha256"], "source_sha256": initial_source,
+              "core_dependency": core_report,
               "note": "Template only. Requires configured signing and actual device acceptance before distribution."}
     (output / "TEMPLATE-BUILD.json").write_text(json.dumps(report, indent=2) + "\n")
     print("Created reusable unsigned template: " + str(artifact))
@@ -217,6 +236,8 @@ def main() -> None:
     p.add_argument("--app", type=Path)
     p.add_argument("--output", type=Path)
     p.add_argument("--bundle-id")
+    p.add_argument("--prebuilt-core-dir", type=Path,
+                   help="Optional directory of the exact official core archives pinned in core_prebuilt.py")
     args = p.parse_args()
     result = toolchain_check(args.platform)
     if args.report:

@@ -5,7 +5,7 @@
 路由器后台的“固件与 App 安装包”提供独立的 Android / iOS 目标。日常流程复用已经
 编译过的 NativeLink 定制模板，注入 `router-bootstrap.json` 后重新签名；无需每台
 手机都重新编译核心。普通官方客户端没有本项目自动注册与模式控制逻辑，不能替代
-定制模板。当前交付仍没有声称已经提供实际 APK/IPA 模板或已通过移动端编译。
+定制模板。实际 APK/IPA 模板与编译结果以同批产物和构建报告为准。
 
 模板必须包含 `nativelink-template.json`，其中 `template_protocol` 为
 `nativelink-bootstrap-v1`，`supports_router_ca` 为 true，并记录锁定核心与客户端
@@ -114,6 +114,12 @@ clients/android/app/src/main/assets/router-bootstrap.json
 - 官方 Gradle wrapper 9.7.0；Android Gradle Plugin 9.3.1；Kotlin 2.4.10。
 - 全部 Gradle/Maven/Go 依赖及子模块可下载的网络环境。
 - 自己的 Android 发布签名 keystore。
+
+首次模板也可复用固定提交的官方四 ABI libbox AAR，再使用官方 `merge_aar` 合并。
+入口为 `build_mobile_template.py --prebuilt-core-dir /absolute/official-android-core`；
+每个下载 ZIP 的文件名、大小、SHA-256 和官方 Actions ID 固定在 `core_prebuilt.py`，
+缺失或不匹配会失败。该路径仍实际执行 NativeLink 的 Gradle/SDK 编译，不把官方
+客户端 APK 当作定制模板。详细输入来源和命令见预制模板说明。
 
 NativeLink 最低 Android API 为 24（Android 7），包括源码中的 legacy flavor。
 

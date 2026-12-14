@@ -11,10 +11,11 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: nativelink-ios-template-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   unsigned-template:
@@ -40,16 +41,40 @@ jobs:
           set -euo pipefail
           python3 nativelink/mobile/build_mobile_template.py --platform ios --preflight-only
           python3 nativelink/tools/prepare_mobile.py --platform ios --workdir "$RUNNER_TEMP/nativelink-inputs"
-      - name: Compile the reusable unsigned iOS template
+      - name: Obtain the exact official core dependency when available
+        id: official-core
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
+          core_inputs="$RUNNER_TEMP/nativelink-official-core"
+          mkdir -m 700 "$core_inputs"
+          if gh api repos/SagerNet/sing-box/actions/artifacts/15469981970/zip > "$core_inputs/core.partial"; then
+            mv "$core_inputs/core.partial" "$core_inputs/libbox-apple-ios-arm64.zip"
+            printf 'directory=%s\n' "$core_inputs" >> "$GITHUB_OUTPUT"
+            echo "The template builder will verify the pinned official archive before use."
+          else
+            rm -f "$core_inputs/core.partial"
+            echo "Official dependency could not be retrieved; using the complete pinned source build."
+          fi
+      - name: Compile the reusable unsigned iOS template
+        env:
+          NATIVELINK_CORE_INPUTS: ${{ steps.official-core.outputs.directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          core_args=()
+          if [ -n "$NATIVELINK_CORE_INPUTS" ]; then
+            core_args=(--prebuilt-core-dir "$NATIVELINK_CORE_INPUTS")
+          fi
           python3 nativelink/mobile/build_mobile_template.py \
             --platform ios --source "$GITHUB_WORKSPACE/nativelink" \
             --core "$RUNNER_TEMP/nativelink-inputs/core" \
             --app "$RUNNER_TEMP/nativelink-inputs/ios" \
             --output "$RUNNER_TEMP/nativelink-ios-build" \
             --bundle-id "$NATIVELINK_TEMPLATE_BUNDLE_ID" \
+            "${core_args[@]}" \
             2>&1 | tee "$RUNNER_TEMP/nativelink-ios-template-build.log"
       - name: Retain unsigned template and its source binding
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
