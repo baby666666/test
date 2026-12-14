@@ -77,6 +77,7 @@ def validate_checkout(source: Path, core: Path, app: Path, target: str) -> None:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(scratch) / "index"))
         command(["git", "read-tree", "HEAD"], cwd=app, env=env)
         command(["git", "apply", "--cached", str(source / "mobile" / (target + ".patch"))], cwd=app, env=env)
+        command(["git", "update-index", "--refresh"], cwd=app, env=env)
         command(["git", "diff-files", "--quiet", "--ignore-submodules=all"], cwd=app, env=env)
         if command(["git", "ls-files", "--others", "--exclude-standard"], cwd=app, env=env, capture=True):
             raise ValueError("Unexpected untracked files in the patched client checkout")
