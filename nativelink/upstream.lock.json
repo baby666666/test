@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "product": "NativeLink",
+  "version": "0.2.0-dev",
+  "router": {
+    "repository": "https://github.com/baby666666/test",
+    "commit": "254c6433e0672d2707ae0c82394c7d8cb1da1d4c",
+    "release_tag": "v1.0",
+    "source_archive": "NativeRouting-1.0-Formal-AI-Rebuild.tar.gz",
+    "archive_sha256": "e5143e12fbc8eaccaeab89fae07b36c3b68714ccb19d74975b49d078e4ff40c5",
+    "base_firmware": "iKuai x64 3.7.27 Enterprise / NativeRouting 1.0"
+  },
+  "core": {
+    "repository": "https://github.com/SagerNet/sing-box.git",
+    "commit": "36c518d82febfc36a2ce65ab5557ab14948e9afa",
+    "version": "1.14.7"
+  },
+  "android": {
+    "repository": "https://github.com/SagerNet/sing-box-for-android.git",
+    "commit": "f8d872366f15945f2bde7ebd2f8c47079ff36494",
+    "patch": "mobile/android.patch"
+  },
+  "ios": {
+    "repository": "https://github.com/SagerNet/sing-box-for-apple.git",
+    "commit": "47bb90d8fd129e6872772fc70e9f401ef62f41b4",
+    "patch": "mobile/ios.patch"
+  }
+}

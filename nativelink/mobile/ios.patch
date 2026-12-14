@@ -1,0 +1,2130 @@
+diff --git a/.gitignore b/.gitignore
+index f77c1a5..5bcae61 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -14,3 +14,7 @@ AGENTS.md
+ /fastlane/test_output/
+ /fastlane/.bundle/
+ /fastlane/.cache/
++
++# Per-device activation and signing material must stay outside Git.
++/SFI/router-bootstrap.json
++/NativeLinkSigning.xcconfig
+diff --git a/Extension/Extension.entitlements b/Extension/Extension.entitlements
+index 188f7d8..090002e 100644
+--- a/Extension/Extension.entitlements
++++ b/Extension/Extension.entitlements
+@@ -6,21 +6,13 @@
+ 	<array>
+ 		<string>packet-tunnel-provider</string>
+ 	</array>
+-	<key>com.apple.developer.networking.multicast</key>
+-	<true/>
+-	<key>com.apple.developer.networking.wifi-info</key>
+-	<true/>
+-	<key>com.apple.security.app-sandbox</key>
+-	<true/>
+ 	<key>com.apple.security.application-groups</key>
+ 	<array>
+ 		<string>$(APP_GROUP_IDENTIFIER)</string>
+ 	</array>
+-	<key>com.apple.security.network.client</key>
+-	<true/>
+-	<key>com.apple.security.network.server</key>
+-	<true/>
+-	<key>com.apple.security.personal-information.location</key>
+-	<true/>
++	<key>keychain-access-groups</key>
++	<array>
++		<string>$(AppIdentifierPrefix)$(BASE_PACKAGE_IDENTIFIER).nativelink</string>
++	</array>
+ </dict>
+ </plist>
+diff --git a/Extension/Info.plist b/Extension/Info.plist
+index 81f2b5b..df6fa10 100644
+--- a/Extension/Info.plist
++++ b/Extension/Info.plist
+@@ -13,5 +13,7 @@
+ 		<key>NSExtensionPrincipalClass</key>
+ 		<string>$(PRODUCT_MODULE_NAME).PacketTunnelProvider</string>
+ 	</dict>
++	<key>NativeLinkKeychainAccessGroup</key>
++	<string>$(AppIdentifierPrefix)$(BASE_PACKAGE_IDENTIFIER).nativelink</string>
+ </dict>
+ </plist>
+diff --git a/Library/NativeLink/NativeLinkProfileUpdater.swift b/Library/NativeLink/NativeLinkProfileUpdater.swift
+new file mode 100644
+index 0000000..028f09f
+--- /dev/null
++++ b/Library/NativeLink/NativeLinkProfileUpdater.swift
+@@ -0,0 +1,197 @@
++#if os(iOS)
++import Foundation
++
++// Lives in the packet-tunnel extension. The host app may be suspended while a
++// phone lends its connection, so a foreground-only timer would miss changes.
++final class NativeLinkProfileUpdater {
++    private weak var provider: ExtensionProvider?
++    private let queue = DispatchQueue(label: "net.nativelink.configuration")
++    private var generation = 0
++    private var failures = 0
++    private var timer: DispatchSourceTimer?
++    private var task: Task<Void, Never>?
++
++    init(_ provider: ExtensionProvider) { self.provider = provider }
++
++    func check() {
++        queue.async { [self] in
++            guard task == nil else { return }
++            timer?.cancel()
++            timer = nil
++            let currentGeneration = generation
++            task = Task { [self] in
++                let delay = await run(currentGeneration)
++                queue.async { [self] in
++                    guard generation == currentGeneration else { return }
++                    task = nil
++                    guard let delay else { return }
++                    let timer = DispatchSource.makeTimerSource(queue: queue)
++                    timer.schedule(deadline: .now() + delay)
++                    timer.setEventHandler { [weak self] in self?.check() }
++                    timer.resume()
++                    self.timer = timer
++                }
++            }
++        }
++    }
++
++    func cancel() {
++        queue.sync {
++            generation += 1
++            task?.cancel()
++            task = nil
++            timer?.cancel()
++            timer = nil
++        }
++    }
++
++    private func isCurrent(_ value: Int, profileID: Int64) -> Bool {
++        guard queue.sync(execute: { generation == value }), let provider,
++              provider.commandServer != nil,
++              (provider.tunnelOptions?["profileID"] as? NSNumber)?.int64Value == profileID,
++              let state = try? NativeLinkStore.load(), state.profileID == profileID,
++              state.desiredRunning, !state.revoked
++        else { return false }
++        return true
++    }
++
++    private func ensureCurrent(_ value: Int, profileID: Int64) throws {
++        try Task.checkCancellation()
++        if !isCurrent(value, profileID: profileID) { throw CancellationError() }
++    }
++
++    private func apply(_ update: NativeLinkEnvelope, credential: NativeLinkCredential,
++                       state: NativeLinkState, generation: Int, profileID: Int64,
++                       provider: ExtensionProvider) async throws {
++        try await update.validate()
++        try ensureCurrent(generation, profileID: profileID)
++        guard let oldContent = provider.tunnelOptions?["configContent"] as? String else {
++            throw NativeLinkError.invalidConfig
++        }
++        let oldDigest = nativeLinkDigest(oldContent)
++        try await BlockingIO.run { try NativeLinkStore.writeConfig(update.configContent) }
++        do {
++            try await provider.reloadService(configContent: update.configContent, profileID: profileID) { [weak self] in
++                self?.isCurrent(generation, profileID: profileID) == true
++            }
++            try ensureCurrent(generation, profileID: profileID)
++            try NativeLinkStore.update {
++                guard $0.deviceID == credential.deviceID, $0.profileID == profileID,
++                      $0.desiredRunning, !$0.revoked else { throw CancellationError() }
++                $0.mode = update.mode
++                $0.revision = update.revision
++                $0.configDigest = nativeLinkDigest(update.configContent)
++                $0.appliedRevision = update.revision
++                $0.issue = nil
++            }
++        } catch {
++            // A cancellation must never restart a core the user just stopped.
++            // Restore the file only if no newer operation has replaced it.
++            try? await BlockingIO.run {
++                if (try? String(contentsOf: NativeLinkStore.configURL)) == update.configContent {
++                    try NativeLinkStore.writeConfig(oldContent)
++                }
++            }
++            if isCurrent(generation, profileID: profileID), !(error is CancellationError) {
++                do {
++                    try await provider.reloadService(configContent: oldContent, profileID: profileID) { [weak self] in
++                        self?.isCurrent(generation, profileID: profileID) == true
++                    }
++                    try NativeLinkStore.update {
++                        guard $0.deviceID == credential.deviceID else { throw CancellationError() }
++                        $0.revision = state.revision
++                        $0.mode = state.mode
++                        $0.configDigest = oldDigest
++                        $0.appliedRevision = state.appliedRevision
++                        $0.issue = "apply_failed"
++                    }
++                } catch {
++                    try? NativeLinkStore.update { $0.issue = "apply_failed" }
++                    provider.cancelTunnelWithError(NativeLinkError.invalidConfig)
++                }
++            }
++            throw error
++        }
++    }
++
++    private func run(_ generation: Int) async -> TimeInterval? {
++        guard let provider,
++              let profileID = (provider.tunnelOptions?["profileID"] as? NSNumber)?.int64Value
++        else { return nil }
++        var requestDeviceID: String?
++        do {
++            try ensureCurrent(generation, profileID: profileID)
++            guard let credential = try NativeLinkKeychain.load(),
++                  var state = try NativeLinkStore.load(), state.deviceID == credential.deviceID,
++                  let activeContent = provider.tunnelOptions?["configContent"] as? String
++            else { throw NativeLinkError.credentials }
++            requestDeviceID = credential.deviceID
++
++            // startTunnel has already returned from startOrReloadService here.
++            // Do not infer "applied" merely from a saved file or start request.
++            if nativeLinkDigest(activeContent) == state.configDigest, state.appliedRevision != state.revision {
++                state = try NativeLinkStore.update {
++                    guard $0.profileID == profileID, $0.desiredRunning, !$0.revoked else { throw CancellationError() }
++                    $0.appliedRevision = $0.revision
++                }
++            }
++
++            let update = try await NativeLinkHTTP.fetch(credential)
++            try ensureCurrent(generation, profileID: profileID)
++            if update.revision == state.revision,
++               nativeLinkDigest(update.configContent) != state.configDigest {
++                throw NativeLinkError.invalidResponse
++            }
++            if update.revision != state.revision || nativeLinkDigest(activeContent) != state.configDigest {
++                try await apply(update, credential: credential, state: state, generation: generation,
++                                profileID: profileID, provider: provider)
++                provider.writeMessage("(NativeLink) router configuration applied", level: .info)
++            }
++            try ensureCurrent(generation, profileID: profileID)
++            try await NativeLinkHTTP.acknowledge(credential, revision: update.revision)
++            try ensureCurrent(generation, profileID: profileID)
++            try NativeLinkStore.update {
++                guard $0.revision == update.revision, $0.desiredRunning, !$0.revoked else { throw CancellationError() }
++                $0.acknowledgedRevision = update.revision
++                $0.lastSync = Date().timeIntervalSince1970
++                $0.issue = nil
++            }
++            queue.sync { failures = 0 }
++            return 30
++        } catch is CancellationError {
++            return nil
++        } catch NativeLinkError.revoked {
++            guard let deviceID = requestDeviceID, isCurrent(generation, profileID: profileID) else { return nil }
++            do { try NativeLinkStore.revoke(deviceID: deviceID) }
++            catch { return nil }
++            guard queue.sync(execute: { self.generation == generation }),
++                  (try? NativeLinkStore.load())?.deviceID == deviceID else { return nil }
++            provider.cancelTunnelWithError(NativeLinkError.revoked)
++            return nil
++        } catch NativeLinkError.unauthorized {
++            guard let deviceID = requestDeviceID, isCurrent(generation, profileID: profileID) else { return nil }
++            do { try NativeLinkStore.revoke(deviceID: deviceID, issue: "unauthorized") }
++            catch { return nil }
++            guard queue.sync(execute: { self.generation == generation }),
++                  (try? NativeLinkStore.load())?.deviceID == deviceID else { return nil }
++            provider.cancelTunnelWithError(NativeLinkError.unauthorized)
++            return nil
++        } catch {
++            guard isCurrent(generation, profileID: profileID) else { return nil }
++            let issue: String
++            switch error {
++            case NativeLinkError.invalidConfig: issue = "invalid_config"
++            case NativeLinkError.pending: issue = "pending"
++            default: issue = "sync_unavailable"
++            }
++            try? NativeLinkStore.update { $0.issue = issue }
++            // No URL, identity, config, server body, or credential is logged.
++            provider.writeMessage("(NativeLink) configuration sync delayed; retaining the last applied profile", level: .warn)
++            return queue.sync {
++                failures = min(failures + 1, 5)
++                return min(30 * pow(2.0, Double(failures - 1)), 300)
++            }
++        }
++    }
++}
++#endif
+diff --git a/Library/NativeLink/NativeLinkProtocol.swift b/Library/NativeLink/NativeLinkProtocol.swift
+new file mode 100644
+index 0000000..dd058146cec3dc139995cdc8fb3b7b877431976e
+--- /dev/null
++++ b/Library/NativeLink/NativeLinkProtocol.swift
+@@ -0,0 +1,342 @@
++#if os(iOS)
++import CryptoKit
++import Foundation
++import Libbox
++import Security
++
++public enum NativeLinkMode: String, Codable, Sendable {
++    case access, lend, both
++
++    public var title: String {
++        switch self {
++        case .access: return "手机使用路由器网络"
++        case .lend: return "路由器借用手机网络"
++        case .both: return "双向使用"
++        }
++    }
++}
++
++public enum NativeLinkError: Error, LocalizedError {
++    case invalidBootstrap, invalidResponse, invalidConfig, credentials, signing
++    case revoked, unauthorized, pending, unreachable, storage, stopped, server(Int)
++
++    public var errorDescription: String? {
++        switch self {
++        case .invalidBootstrap: return "激活信息无效。请使用路由器生成的完整激活 JSON。"
++        case .invalidResponse: return "路由器返回的配置格式或设备身份不匹配。"
++        case .invalidConfig: return "新配置未通过 sing-box 校验，已保留原配置。"
++        case .credentials: return "无法读取设备凭证，请检查设备是否已解锁。"
++        case .signing: return "签名缺少 NativeLink 的共享 Keychain 或 App Group 设置。"
++        case .revoked: return "路由器已停用这台设备，请获取新的激活信息。"
++        case .unauthorized: return "设备凭证已失效，请重新激活。"
++        case .pending: return "路由器正在创建或切换接口，请稍后重试。"
++        case .unreachable: return "暂时无法连接路由器，请检查网络和路由器地址。"
++        case .storage: return "无法保存连接设置，请检查可用存储空间。"
++        case .stopped: return "连接已停止。再次连接需要在 App 中点击连接。"
++        case let .server(code): return "路由器暂时无法处理请求（\(code)）。"
++        }
++    }
++}
++
++struct NativeLinkBootstrap: Decodable, Sendable {
++    let schemaVersion: Int
++    let apiURL: String
++    let invite: String
++    let displayName: String
++    let caPEM: String?
++
++    enum CodingKeys: String, CodingKey {
++        case schemaVersion = "schema_version", apiURL = "api_url"
++        case invite, displayName = "display_name", caPEM = "ca_pem"
++    }
++
++    static func parse(_ data: Data) throws -> NativeLinkBootstrap {
++        guard data.count <= 16 * 1024,
++              let value = try? JSONDecoder().decode(Self.self, from: data),
++              value.schemaVersion == 1,
++              (43 ... 128).contains(value.invite.utf8.count),
++              value.invite.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil,
++              !value.displayName.isEmpty, value.displayName.utf8.count <= 256
++        else { throw NativeLinkError.invalidBootstrap }
++        _ = try NativeLinkHTTP.origin(value.apiURL)
++        _ = try NativeLinkTrust.anchor(value.caPEM)
++        return value
++    }
++}
++
++struct NativeLinkCredential: Codable, Sendable {
++    var deviceID: String
++    var secret: String
++    var apiURL: String
++    var caPEM: String?
++    // Retained only until the first configuration has been saved successfully.
++    var invite: String?
++
++    var authorization: String { "Bearer \(deviceID).\(secret)" }
++
++    static func create(_ bootstrap: NativeLinkBootstrap) throws -> Self {
++        var bytes = [UInt8](repeating: 0, count: 32)
++        let result = bytes.withUnsafeMutableBytes {
++            SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!)
++        }
++        guard result == errSecSuccess else { throw NativeLinkError.credentials }
++        let secret = Data(bytes).base64EncodedString()
++            .replacingOccurrences(of: "+", with: "-")
++            .replacingOccurrences(of: "/", with: "_")
++            .replacingOccurrences(of: "=", with: "")
++        return Self(deviceID: UUID().uuidString.lowercased(), secret: secret,
++                    apiURL: try NativeLinkHTTP.origin(bootstrap.apiURL).absoluteString,
++                    caPEM: bootstrap.caPEM, invite: bootstrap.invite)
++    }
++}
++
++enum NativeLinkKeychain {
++    private static func query() throws -> [String: Any] {
++        guard let group = Bundle.main.object(forInfoDictionaryKey: "NativeLinkKeychainAccessGroup") as? String,
++              !group.isEmpty, !group.contains("$(")
++        else { throw NativeLinkError.signing }
++        return [
++            kSecClass as String: kSecClassGenericPassword,
++            kSecAttrService as String: "\(AppConfiguration.packageName).nativelink",
++            kSecAttrAccount as String: "device-v1",
++            kSecAttrAccessGroup as String: group,
++        ]
++    }
++
++    static func load() throws -> NativeLinkCredential? {
++        var query = try query()
++        query[kSecReturnData as String] = true
++        query[kSecMatchLimit as String] = kSecMatchLimitOne
++        var item: CFTypeRef?
++        let status = SecItemCopyMatching(query as CFDictionary, &item)
++        if status == errSecItemNotFound { return nil }
++        guard status == errSecSuccess, let data = item as? Data,
++              let credential = try? JSONDecoder().decode(NativeLinkCredential.self, from: data),
++              UUID(uuidString: credential.deviceID)?.uuidString.lowercased() == credential.deviceID,
++              credential.secret.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil
++        else { throw NativeLinkError.credentials }
++        _ = try NativeLinkHTTP.origin(credential.apiURL)
++        _ = try NativeLinkTrust.anchor(credential.caPEM)
++        return credential
++    }
++
++    static func save(_ credential: NativeLinkCredential) throws {
++        let query = try query()
++        let data = try JSONEncoder().encode(credential)
++        let attributes: [String: Any] = [
++            kSecValueData as String: data,
++            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
++        ]
++        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
++        if status == errSecItemNotFound {
++            status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
++        }
++        guard status == errSecSuccess else { throw NativeLinkError.credentials }
++    }
++
++    static func remove() throws {
++        let status = SecItemDelete(try query() as CFDictionary)
++        guard status == errSecSuccess || status == errSecItemNotFound else {
++            throw NativeLinkError.credentials
++        }
++    }
++}
++
++struct NativeLinkEnvelope: Sendable {
++    let deviceID: String
++    let displayName: String
++    let mode: NativeLinkMode
++    let revision: String
++    let configContent: String
++
++    init(_ data: Data, credential: NativeLinkCredential) throws {
++        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++              object["schema_version"] as? Int == 1,
++              let deviceID = object["device_id"] as? String, deviceID == credential.deviceID,
++              let displayName = object["display_name"] as? String, displayName.utf8.count <= 256,
++              let modeString = object["mode"] as? String, let mode = NativeLinkMode(rawValue: modeString),
++              let revision = object["revision"] as? String,
++              revision.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
++              let config = object["config"] as? [String: Any],
++              let content = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]),
++              let configContent = String(data: content, encoding: .utf8)
++        else { throw NativeLinkError.invalidResponse }
++        self.deviceID = deviceID
++        self.displayName = displayName
++        self.mode = mode
++        self.revision = revision
++        self.configContent = configContent
++    }
++
++    func validate() async throws {
++        let content = configContent
++        try await BlockingIO.run {
++            var error: NSError?
++            LibboxCheckConfig(content, &error)
++            // libbox diagnostics can contain config values. Never forward them
++            // to logging, the router, or the visible connection-status text.
++            if error != nil { throw NativeLinkError.invalidConfig }
++        }
++    }
++}
++
++private enum NativeLinkTrust {
++    static func anchor(_ pem: String?) throws -> SecCertificate? {
++        guard let pem, !pem.isEmpty else { return nil }
++        let text = pem.trimmingCharacters(in: .whitespacesAndNewlines)
++        let begin = "-----BEGIN CERTIFICATE-----", end = "-----END CERTIFICATE-----"
++        guard pem.utf8.count <= 8192, text.hasPrefix(begin), text.hasSuffix(end) else {
++            throw NativeLinkError.invalidBootstrap
++        }
++        let content = text.dropFirst(begin.count).dropLast(end.count)
++        let base64 = content.filter { !$0.isWhitespace }
++        guard !base64.isEmpty,
++              base64.range(of: "^[A-Za-z0-9+/]+={0,2}$", options: .regularExpression) != nil,
++              let der = Data(base64Encoded: base64),
++              let certificate = SecCertificateCreateWithData(nil, der as CFData) else {
++            throw NativeLinkError.invalidBootstrap
++        }
++        return certificate
++    }
++}
++
++private final class NativeLinkNoRedirect: NSObject, URLSessionTaskDelegate {
++    private let expectedHost: String
++    private let expectedPort: Int
++    private let anchorDER: Data?
++
++    init(_ credential: NativeLinkCredential) throws {
++        let origin = try NativeLinkHTTP.origin(credential.apiURL)
++        guard let host = origin.host else { throw NativeLinkError.invalidBootstrap }
++        expectedHost = host.lowercased()
++        expectedPort = origin.port ?? 443
++        anchorDER = try NativeLinkTrust.anchor(credential.caPEM).map { SecCertificateCopyData($0) as Data }
++        super.init()
++    }
++
++    func urlSession(_: URLSession, didReceive challenge: URLAuthenticationChallenge,
++                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
++        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
++            completionHandler(.performDefaultHandling, nil)
++            return
++        }
++        guard challenge.protectionSpace.host.lowercased() == expectedHost,
++              challenge.protectionSpace.port == expectedPort,
++              challenge.protectionSpace.protocol?.lowercased() == "https" else {
++            completionHandler(.cancelAuthenticationChallenge, nil)
++            return
++        }
++        guard let anchorDER else {
++            completionHandler(.performDefaultHandling, nil)
++            return
++        }
++        guard let anchor = SecCertificateCreateWithData(nil, anchorDER as CFData),
++              let trust = challenge.protectionSpace.serverTrust,
++              SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, expectedHost as CFString)) == errSecSuccess,
++              SecTrustSetAnchorCertificates(trust, [anchor] as CFArray) == errSecSuccess,
++              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
++              SecTrustEvaluateWithError(trust, nil) else {
++            completionHandler(.cancelAuthenticationChallenge, nil)
++            return
++        }
++        completionHandler(.useCredential, URLCredential(trust: trust))
++    }
++
++    func urlSession(_: URLSession, task _: URLSessionTask,
++                    willPerformHTTPRedirection _: HTTPURLResponse,
++                    newRequest _: URLRequest,
++                    completionHandler: @escaping (URLRequest?) -> Void) {
++        completionHandler(nil)
++    }
++}
++
++enum NativeLinkHTTP {
++    private static let maxResponseBytes = 512 * 1024
++
++    static func origin(_ value: String) throws -> URL {
++        guard var parts = URLComponents(string: value), parts.scheme?.lowercased() == "https",
++              let host = parts.host, !host.isEmpty,
++              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
++              parts.path.isEmpty || parts.path == "/",
++              parts.port == nil || (1 ... 65535).contains(parts.port!),
++              !value.contains("\n"), !value.contains("\r")
++        else { throw NativeLinkError.invalidBootstrap }
++        parts.path = ""
++        guard let url = parts.url else { throw NativeLinkError.invalidBootstrap }
++        return url
++    }
++
++    static func request(_ credential: NativeLinkCredential, path: String,
++                        body: [String: Any]? = nil, authenticated: Bool = true) async throws -> Data {
++        let url = try origin(credential.apiURL).appendingPathComponent(path)
++        var request = URLRequest(url: url)
++        request.httpMethod = body == nil ? "GET" : "POST"
++        request.timeoutInterval = 20
++        request.setValue("application/json", forHTTPHeaderField: "Accept")
++        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
++        request.setValue("NativeLink/0.1 (iOS)", forHTTPHeaderField: "User-Agent")
++        if authenticated { request.setValue(credential.authorization, forHTTPHeaderField: "Authorization") }
++        if let body {
++            request.httpBody = try JSONSerialization.data(withJSONObject: body)
++            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        }
++
++        let configuration = URLSessionConfiguration.ephemeral
++        configuration.urlCache = nil
++        configuration.urlCredentialStorage = nil
++        configuration.httpCookieStorage = nil
++        configuration.httpShouldSetCookies = false
++        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
++        configuration.timeoutIntervalForRequest = 20
++        configuration.timeoutIntervalForResource = 30
++        configuration.waitsForConnectivity = false
++        configuration.httpMaximumConnectionsPerHost = 1
++        let session = URLSession(configuration: configuration, delegate: try NativeLinkNoRedirect(credential), delegateQueue: nil)
++        defer { session.invalidateAndCancel() }
++
++        do {
++            let (bytes, response) = try await session.bytes(for: request)
++            guard let http = response as? HTTPURLResponse, http.url == url else {
++                throw NativeLinkError.invalidResponse
++            }
++            switch http.statusCode {
++            case 200: break
++            case 401: throw NativeLinkError.unauthorized
++            case 409: throw NativeLinkError.pending
++            case 410: throw NativeLinkError.revoked
++            default: throw NativeLinkError.server(http.statusCode)
++            }
++            guard http.expectedContentLength <= Int64(maxResponseBytes) else {
++                throw NativeLinkError.invalidResponse
++            }
++            var data = Data()
++            for try await byte in bytes {
++                if data.count % 4096 == 0 { try Task.checkCancellation() }
++                guard data.count < maxResponseBytes else { throw NativeLinkError.invalidResponse }
++                data.append(byte)
++            }
++            return data
++        } catch is CancellationError {
++            throw CancellationError()
++        } catch let error as NativeLinkError {
++            throw error
++        } catch {
++            if Task.isCancelled { throw CancellationError() }
++            throw NativeLinkError.unreachable
++        }
++    }
++
++    static func fetch(_ credential: NativeLinkCredential) async throws -> NativeLinkEnvelope {
++        let data = try await request(credential, path: "v1/config")
++        return try NativeLinkEnvelope(data, credential: credential)
++    }
++
++    static func acknowledge(_ credential: NativeLinkCredential, revision: String) async throws {
++        _ = try await request(credential, path: "v1/ack", body: ["revision": revision])
++    }
++}
++
++func nativeLinkDigest(_ content: String) -> String {
++    SHA256.hash(data: Data(content.utf8)).map { String(format: "%02x", $0) }.joined()
++}
++#endif
+diff --git a/Library/NativeLink/NativeLinkStore.swift b/Library/NativeLink/NativeLinkStore.swift
+new file mode 100644
+index 0000000..a0f05ed
+--- /dev/null
++++ b/Library/NativeLink/NativeLinkStore.swift
+@@ -0,0 +1,248 @@
++#if os(iOS)
++import Darwin
++import Foundation
++
++public struct NativeLinkState: Codable, Sendable {
++    public var deviceID: String
++    public var apiURL: String
++    public var routerName: String
++    public var profileID: Int64?
++    public var mode: NativeLinkMode = .lend
++    public var revision = ""
++    public var configDigest = ""
++    public var appliedRevision = ""
++    public var acknowledgedRevision = ""
++    public var desiredRunning = false
++    public var autoReconnect = true
++    public var revoked = false
++    public var lastSync: TimeInterval?
++    public var issue: String?
++}
++
++public enum NativeLinkStore {
++    static let managedPath = "NativeLink/managed.json"
++    private static var directory: URL {
++        FilePath.sharedDirectory.appendingPathComponent("NativeLink", isDirectory: true)
++    }
++    private static var stateURL: URL { directory.appendingPathComponent("state.json") }
++    static var configURL: URL { FilePath.sharedDirectory.appendingPathComponent(managedPath) }
++
++    private static func prepareDirectory() throws {
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
++                                               attributes: [.posixPermissions: 0o700,
++                                                            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
++        var resourceValues = URLResourceValues()
++        resourceValues.isExcludedFromBackup = true
++        var protectedDirectory = directory
++        try protectedDirectory.setResourceValues(resourceValues)
++    }
++
++    // Separate processes (the app and packet tunnel) edit the state. An actor
++    // alone cannot protect those edits. flock plus an atomic rename does.
++    private static func withLock<T>(_ action: () throws -> T) throws -> T {
++        try prepareDirectory()
++        let descriptor = open(directory.appendingPathComponent("state.lock").path,
++                              O_CREAT | O_RDWR | O_CLOEXEC, mode_t(S_IRUSR | S_IWUSR))
++        guard descriptor >= 0 else { throw NativeLinkError.storage }
++        defer { close(descriptor) }
++        while flock(descriptor, LOCK_EX) != 0 {
++            if errno != EINTR { throw NativeLinkError.storage }
++        }
++        defer { flock(descriptor, LOCK_UN) }
++        return try action()
++    }
++
++    private static func readLocked() throws -> NativeLinkState? {
++        guard FileManager.default.fileExists(atPath: stateURL.path) else { return nil }
++        let data = try Data(contentsOf: stateURL)
++        guard data.count < 64 * 1024 else { throw NativeLinkError.storage }
++        return try JSONDecoder().decode(NativeLinkState.self, from: data)
++    }
++
++    private static func writeLocked(_ value: NativeLinkState) throws {
++        let data = try JSONEncoder().encode(value)
++        try data.write(to: stateURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
++        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)
++    }
++
++    public static func load() throws -> NativeLinkState? {
++        try withLock { try readLocked() }
++    }
++
++    static func createIfMissing(_ value: NativeLinkState) throws {
++        try withLock {
++            if let existing = try readLocked() {
++                guard existing.deviceID == value.deviceID, existing.apiURL == value.apiURL else {
++                    throw NativeLinkError.credentials
++                }
++            } else {
++                try writeLocked(value)
++            }
++        }
++    }
++
++    @discardableResult
++    static func update(_ body: (inout NativeLinkState) throws -> Void) throws -> NativeLinkState {
++        try withLock {
++            guard var state = try readLocked() else { throw NativeLinkError.credentials }
++            try body(&state)
++            try writeLocked(state)
++            return state
++        }
++    }
++
++    public static func setRunning(_ running: Bool) throws {
++        try update {
++            if running, $0.revoked { throw NativeLinkError.revoked }
++            $0.desiredRunning = running
++            if running { $0.issue = nil }
++        }
++    }
++
++    public static func setAutoReconnect(_ enabled: Bool) throws {
++        try update { $0.autoReconnect = enabled }
++    }
++
++    static func revoke(deviceID: String, issue: String = "revoked") throws {
++        try update {
++            guard $0.deviceID == deviceID else { throw CancellationError() }
++            $0.revoked = true
++            $0.desiredRunning = false
++            $0.issue = issue
++        }
++    }
++
++    static func writeConfig(_ content: String) throws {
++        try prepareDirectory()
++        try Data(content.utf8).write(to: configURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
++        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
++    }
++
++    static func clear() throws {
++        try withLock {
++            if FileManager.default.fileExists(atPath: configURL.path) {
++                try FileManager.default.removeItem(at: configURL)
++            }
++            if FileManager.default.fileExists(atPath: stateURL.path) {
++                try FileManager.default.removeItem(at: stateURL)
++            }
++        }
++    }
++
++    // Called before the extension starts the core, including system On Demand
++    // starts. A stale OS reconnect must not override the user's Stop button.
++    static func checkMayStart(profileID: Int64?) throws {
++        guard let state = try load(), let profileID, state.profileID == profileID else {
++            throw NativeLinkError.credentials
++        }
++        if state.revoked { throw NativeLinkError.revoked }
++        if !state.desiredRunning { throw NativeLinkError.stopped }
++    }
++}
++
++public actor NativeLinkEnrollment {
++    public static let shared = NativeLinkEnrollment()
++
++    public static func hasIdentity() throws -> Bool { try NativeLinkKeychain.load() != nil }
++
++    public static func embeddedBootstrap() throws -> String? {
++        guard let url = Bundle.main.url(forResource: "router-bootstrap", withExtension: "json") else { return nil }
++        let data = try Data(contentsOf: url)
++        _ = try NativeLinkBootstrap.parse(data)
++        return String(data: data, encoding: .utf8)
++    }
++
++    // Only the app enrolls and creates a profile. While connected, all updates
++    // belong to the packet-tunnel process; the app never races it with a write.
++    public func prepare(bootstrapJSON: String?, name: String) async throws -> NativeLinkState {
++        var credential: NativeLinkCredential
++        let bootstrap: NativeLinkBootstrap?
++        if let bootstrapJSON, !bootstrapJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++            bootstrap = try NativeLinkBootstrap.parse(Data(bootstrapJSON.utf8))
++        } else {
++            bootstrap = nil
++        }
++        if let existing = try NativeLinkKeychain.load() {
++            credential = existing
++            if let bootstrap {
++                guard try NativeLinkHTTP.origin(bootstrap.apiURL).absoluteString == existing.apiURL else {
++                    throw NativeLinkError.invalidBootstrap
++                }
++            }
++        } else {
++            guard let bootstrap else { throw NativeLinkError.invalidBootstrap }
++            credential = try NativeLinkCredential.create(bootstrap)
++            // Identity is durable before the first request. Lost responses do
++            // not consume a second invitation or create a second WG interface.
++            try NativeLinkKeychain.save(credential)
++        }
++        try NativeLinkStore.createIfMissing(NativeLinkState(
++            deviceID: credential.deviceID, apiURL: credential.apiURL,
++            routerName: bootstrap?.displayName ?? "我的路由器"
++        ))
++        if try NativeLinkStore.load()?.revoked == true { throw NativeLinkError.revoked }
++
++        let envelope: NativeLinkEnvelope
++        do {
++            if let invite = credential.invite {
++                let boundedName = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
++                let response = try await NativeLinkHTTP.request(credential, path: "v1/enroll", body: [
++                    "invite": invite, "device_id": credential.deviceID,
++                    "device_secret": credential.secret,
++                    "name": boundedName.isEmpty ? "我的 iPhone" : boundedName, "platform": "ios",
++                ], authenticated: false)
++                envelope = try NativeLinkEnvelope(response, credential: credential)
++            } else {
++                envelope = try await NativeLinkHTTP.fetch(credential)
++            }
++        } catch NativeLinkError.revoked {
++            try NativeLinkStore.revoke(deviceID: credential.deviceID)
++            throw NativeLinkError.revoked
++        } catch NativeLinkError.unauthorized {
++            try NativeLinkStore.revoke(deviceID: credential.deviceID, issue: "unauthorized")
++            throw NativeLinkError.unauthorized
++        }
++        try await envelope.validate()
++        try Task.checkCancellation()
++        try await BlockingIO.run { try NativeLinkStore.writeConfig(envelope.configContent) }
++
++        let managed: Profile
++        if let existing = try await ProfileManager.list().first(where: { $0.path == NativeLinkStore.managedPath }) {
++            managed = existing
++        } else {
++            managed = Profile(name: "NativeLink", type: .local, path: NativeLinkStore.managedPath, autoUpdate: false)
++            try await ProfileManager.create(managed)
++        }
++        let state = try NativeLinkStore.update {
++            guard $0.deviceID == credential.deviceID else { throw NativeLinkError.credentials }
++            $0.profileID = managed.mustID
++            $0.mode = envelope.mode
++            $0.revision = envelope.revision
++            $0.configDigest = nativeLinkDigest(envelope.configContent)
++            $0.issue = nil
++        }
++        await SharedPreferences.selectedProfileID.set(managed.mustID)
++        // Route capture is dictated by the managed JSON. These overrides must
++        // not turn a lend-only profile into a whole-device tunnel.
++        await SharedPreferences.includeAllNetworks.set(false)
++        await SharedPreferences.enforceRoutes.set(false)
++        await SharedPreferences.systemProxyEnabled.set(false)
++        await SharedPreferences.excludeDefaultRoute.set(false)
++        await SharedPreferences.alwaysOn.set(false)
++        credential.invite = nil
++        try NativeLinkKeychain.save(credential)
++        return state
++    }
++
++    public func reset() async throws {
++        // The caller waits until the OS tunnel is disconnected before resetting.
++        if let state = try NativeLinkStore.load(), state.desiredRunning { throw NativeLinkError.stopped }
++        for profile in try await ProfileManager.list() where profile.path == NativeLinkStore.managedPath {
++            try await ProfileManager.delete(profile)
++        }
++        try NativeLinkStore.clear()
++        try NativeLinkKeychain.remove()
++        await SharedPreferences.selectedProfileID.set(-1)
++    }
++}
++#endif
+diff --git a/Library/Network/ExtensionPlatformInterface.swift b/Library/Network/ExtensionPlatformInterface.swift
+index 515dedf..b046215 100644
+--- a/Library/Network/ExtensionPlatformInterface.swift
++++ b/Library/Network/ExtensionPlatformInterface.swift
+@@ -19,6 +19,21 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
+         self.tunnel = tunnel
+     }
+ 
++    #if os(iOS)
++        func applyNativeLinkIdleNetwork() async throws {
++            let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
++            settings.mtu = NSNumber(value: 1500)
++            let ipv4 = NEIPv4Settings(addresses: ["198.19.255.1"], subnetMasks: ["255.255.255.255"])
++            ipv4.includedRoutes = []
++            ipv4.excludedRoutes = [NEIPv4Route.default()]
++            settings.ipv4Settings = ipv4
++            // No default route, DNS override, IPv6 route, or proxy. This clears
++            // an old managed TUN without capturing the phone's own traffic.
++            try await tunnel.setTunnelNetworkSettings(settings)
++            networkSettings = settings
++        }
++    #endif
++
+     public func openTun(_ options: LibboxTunOptionsProtocol?, ret0_: UnsafeMutablePointer<Int32>?) throws {
+         try runBlocking { [self] in
+             try await openTun0(options, ret0_)
+diff --git a/Library/Network/ExtensionProvider.swift b/Library/Network/ExtensionProvider.swift
+index 6f682f7..7fb260c 100644
+--- a/Library/Network/ExtensionProvider.swift
++++ b/Library/Network/ExtensionProvider.swift
+@@ -65,6 +65,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
+     public var overridePreferences: OverridePreferences?
+     #if os(iOS)
+         private var screenStateObserver: ScreenStateObserver?
++        private var nativeLinkUpdater: NativeLinkProfileUpdater?
+     #endif
+     #if os(iOS) || os(tvOS)
+         private var profileUpdater: ExtensionProfileUpdater?
+@@ -216,6 +217,9 @@ open class ExtensionProvider: NEPacketTunnelProvider {
+         #endif
+ 
+         let effectiveOptions = try await resolveStartOptions(startOptions)
++        #if os(iOS)
++            try NativeLinkStore.checkMayStart(profileID: (effectiveOptions["profileID"] as? NSNumber)?.int64Value)
++        #endif
+         try applyStartOptions(effectiveOptions)
+         if effectiveOptions["configContent"] == nil {
+             throw ExtensionStartupError("(packet-tunnel) error: missing configContent in tunnel options")
+@@ -300,9 +304,13 @@ open class ExtensionProvider: NEPacketTunnelProvider {
+             profileUpdater.check()
+         #endif
+         #if os(iOS)
++            let nativeLinkUpdater = NativeLinkProfileUpdater(self)
++            self.nativeLinkUpdater = nativeLinkUpdater
++            nativeLinkUpdater.check()
+             if let commandServer {
+                 screenStateObserver = ScreenStateObserver(commandServer: commandServer) {
+                     profileUpdater.check()
++                    nativeLinkUpdater.check()
+                 }
+             }
+         #endif
+@@ -332,9 +340,24 @@ open class ExtensionProvider: NEPacketTunnelProvider {
+             throw ExtensionStartupError("(packet-tunnel) error: missing configContent in tunnel options")
+         }
+ 
++        #if os(iOS)
++            try NativeLinkStore.checkMayStart(profileID: (tunnelOptions?["profileID"] as? NSNumber)?.int64Value)
++        #endif
++
+         let options = LibboxOverrideOptions()
+         do {
+             try commandServer.startOrReloadService(configContent, options: options)
++            #if os(iOS)
++                let object = try JSONSerialization.jsonObject(with: Data(configContent.utf8)) as? [String: Any]
++                let inbounds = object?["inbounds"] as? [[String: Any]] ?? []
++                if !inbounds.contains(where: { $0["type"] as? String == "tun" }) {
++                    // A lend-only config has no TUN inbound. Clear previous
++                    // access/both routes while retaining a valid NE session.
++                    try runBlocking { [self] in
++                        try await platformInterface.applyNativeLinkIdleNetwork()
++                    }
++                }
++            #endif
+         } catch {
+             throw ExtensionStartupError("(packet-tunnel) error: start service: \(error.localizedDescription)")
+         }
+@@ -410,6 +433,11 @@ open class ExtensionProvider: NEPacketTunnelProvider {
+     override open func stopTunnel(with reason: NEProviderStopReason) async {
+         writeMessage("(packet-tunnel) stopping, reason: \(reason)")
+         #if os(iOS)
++            nativeLinkUpdater?.cancel()
++            nativeLinkUpdater = nil
++            if reason == .userInitiated {
++                try? NativeLinkStore.setRunning(false)
++            }
+             screenStateObserver?.cancel()
+             screenStateObserver = nil
+         #endif
+@@ -447,6 +475,10 @@ open class ExtensionProvider: NEPacketTunnelProvider {
+     }
+ 
+     override open func handleAppMessage(_ messageData: Data) async -> Data? {
++        #if os(iOS)
++            nativeLinkUpdater?.cancel()
++            defer { nativeLinkUpdater?.check() }
++        #endif
+         #if os(iOS) || os(tvOS)
+             profileUpdater?.cancel()
+             defer {
+@@ -479,5 +511,8 @@ open class ExtensionProvider: NEPacketTunnelProvider {
+         #if os(iOS) || os(tvOS)
+             profileUpdater?.check()
+         #endif
++        #if os(iOS)
++            nativeLinkUpdater?.check()
++        #endif
+     }
+ }
+diff --git a/Library/Shared/Variant.swift b/Library/Shared/Variant.swift
+index 5d6f878..05b4b8c 100644
+--- a/Library/Shared/Variant.swift
++++ b/Library/Shared/Variant.swift
+@@ -9,7 +9,7 @@ public enum Variant {
+     #endif
+ 
+     #if os(iOS)
+-        public static let applicationName = "SFI"
++        public static let applicationName = "NativeLink"
+     #elseif os(macOS)
+         public static let applicationName = "SFM"
+     #elseif os(tvOS)
+diff --git a/SFI/Application.swift b/SFI/Application.swift
+index 44d3318..eecb8bb 100644
+--- a/SFI/Application.swift
++++ b/SFI/Application.swift
+@@ -1,32 +1,10 @@
+-import ApplicationLibrary
+-import Foundation
+-import Library
+ import SwiftUI
+ 
+ @main
+ struct Application: App {
+     @UIApplicationDelegateAdaptor private var appDelegate: ApplicationDelegate
+-    @StateObject private var environments = ExtensionEnvironments()
+-    @StateObject private var peerStore = TailscaleSSHPeerStore()
+-    @StateObject private var tailscaleViewModel = TailscaleStatusViewModel()
+-    @StateObject private var taildropSendManager = TaildropSendManager()
+-    @StateObject private var taildropInbox = TaildropInboxViewModel()
+-
+-    init() {
+-        Task { @MainActor in
+-            await ImportedFontStore.shared.bootstrap()
+-        }
+-    }
+ 
+     var body: some Scene {
+-        WindowGroup {
+-            MainView()
+-                .tailscaleStatusSubscription(tailscaleViewModel, environments: environments, peerStore: peerStore)
+-                .environmentObject(environments)
+-                .environmentObject(peerStore)
+-                .environmentObject(tailscaleViewModel)
+-                .environmentObject(taildropSendManager)
+-                .environmentObject(taildropInbox)
+-        }
++        WindowGroup { NativeLinkView() }
+     }
+ }
+diff --git a/SFI/ApplicationDelegate.swift b/SFI/ApplicationDelegate.swift
+index 5806a14..92ded73 100644
+--- a/SFI/ApplicationDelegate.swift
++++ b/SFI/ApplicationDelegate.swift
+@@ -1,146 +1,21 @@
+-import ApplicationLibrary
+-import FileProvider
+ import Foundation
+ import Libbox
+ import Library
+-import Network
+ import UIKit
+-import UserNotifications
+-
+-class ApplicationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+-    private var profileServer: ProfileServer?
+-    private var reportTransferServer: ReportTransferServer?
+ 
++class ApplicationDelegate: NSObject, UIApplicationDelegate {
+     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+         LibboxPrepareCrashSignalHandlers()
+         NativeCrashReporter.installForCurrentProcess()
+         LibboxReinstallCrashSignalHandlers()
+         HangWatchdog.installForCurrentProcess()
+-        NSLog("Here I stand")
+         do {
+             try ServiceSetup.apply(crashReportSource: "Application")
+-        } catch {
+-            NSLog("setup service error: \(error.localizedDescription)")
+-        }
+-        do {
+             try ApplicationLocale.apply()
+         } catch {
+-            NSLog("failed to set locale: \(error)")
++            // Never log a config, activation document, or device credential.
++            NSLog("NativeLink initialization did not complete")
+         }
+-        let notificationCenter = UNUserNotificationCenter.current()
+-        notificationCenter.setNotificationCategories([
+-            UNNotificationCategory(
+-                identifier: "OPEN_URL",
+-                actions: [
+-                    UNNotificationAction(identifier: "COPY_URL", title: "Copy URL", options: .foreground, icon: UNNotificationActionIcon(systemImageName: "clipboard.fill")),
+-                    UNNotificationAction(identifier: "OPEN_URL", title: "Open", options: .foreground, icon: UNNotificationActionIcon(systemImageName: "safari.fill")),
+-                ],
+-                intentIdentifiers: []
+-            ),
+-        ])
+-        notificationCenter.delegate = self
+-        #if JAILBREAK
+-            // usernotificationsd only registers the live BulletinBoard data provider that gates
+-            // delivery once requestAuthorization runs from the host app; it never reaches that path
+-            // for a section that is already authorized, so the call must not be skipped.
+-            Task {
+-                do {
+-                    _ = try await notificationCenter.requestAuthorization(options: [.alert, .sound])
+-                } catch {
+-                    NSLog("request notification authorization error: \(error.localizedDescription)")
+-                }
+-            }
+-        #endif
+-        setup()
+         return true
+     }
+-
+-    func userNotificationCenter(_: UNUserNotificationCenter, willPresent _: UNNotification) async -> UNNotificationPresentationOptions {
+-        .banner
+-    }
+-
+-    func userNotificationCenter(_: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+-        if let url = response.notification.request.content.userInfo["OPEN_URL"] as? String {
+-            switch response.actionIdentifier {
+-            case "COPY_URL":
+-                UIPasteboard.general.string = url
+-            default:
+-                await UIApplication.shared.open(URL(string: url)!)
+-            }
+-        }
+-    }
+-
+-    private func setup() {
+-        Task {
+-            do {
+-                try await ProfileUpdateTask.configure()
+-            } catch {
+-                NSLog("setup profile update task error: \(error.localizedDescription)")
+-            }
+-        }
+-        Task {
+-            if UIDevice.current.userInterfaceIdiom == .phone {
+-                await requestNetworkPermission()
+-            }
+-            await setupBackground()
+-        }
+-    }
+-
+-    private nonisolated func setupBackground() async {
+-        if #available(iOS 16.0, *) {
+-            do {
+-                let profileServer = try ProfileServer()
+-                profileServer.start()
+-                await MainActor.run {
+-                    self.profileServer = profileServer
+-                }
+-                NSLog("started profile server")
+-            } catch {
+-                NSLog("setup profile server error: \(error.localizedDescription)")
+-            }
+-            do {
+-                let reportTransferServer = try ReportTransferServer()
+-                reportTransferServer.start()
+-                await MainActor.run {
+-                    self.reportTransferServer = reportTransferServer
+-                }
+-                NSLog("started report transfer server")
+-            } catch {
+-                NSLog("setup report transfer server error: \(error.localizedDescription)")
+-            }
+-            registerFileProviderDomain()
+-        }
+-    }
+-
+-    @available(iOS 16.0, *)
+-    private nonisolated func registerFileProviderDomain() {
+-        let domain = NSFileProviderDomain(
+-            identifier: NSFileProviderDomainIdentifier(AppConfiguration.fileProviderDomainID),
+-            displayName: "sing-box"
+-        )
+-        NSFileProviderManager.add(domain) { error in
+-            if let error {
+-                NSLog("Failed to add file provider domain: \(error)")
+-            }
+-        }
+-    }
+-
+-    private nonisolated func requestNetworkPermission() async {
+-        if await SharedPreferences.networkPermissionRequested.get() {
+-            return
+-        }
+-        if !DeviceCensorship.isChinaDevice() {
+-            await SharedPreferences.networkPermissionRequested.set(true)
+-            return
+-        }
+-        URLSession.shared.dataTask(with: URL(string: "http://captive.apple.com")!) { _, response, _ in
+-            if let response = response as? HTTPURLResponse {
+-                if response.statusCode == 200 {
+-                    Task {
+-                        await SharedPreferences.networkPermissionRequested.set(true)
+-                    }
+-                }
+-            }
+-        }.resume()
+-    }
+ }
+diff --git a/SFI/Info.plist b/SFI/Info.plist
+index 5b00a72..75c5676 100644
+--- a/SFI/Info.plist
++++ b/SFI/Info.plist
+@@ -31,52 +31,11 @@
+ 		<string>ru</string>
+ 		<string>fa</string>
+ 	</array>
+-	<key>CFBundleURLTypes</key>
+-	<array>
+-		<dict>
+-			<key>CFBundleTypeRole</key>
+-			<string>Viewer</string>
+-			<key>CFBundleURLIconFile</key>
+-			<string>AppIcon.icns</string>
+-			<key>CFBundleURLName</key>
+-			<string>sing-box</string>
+-			<key>CFBundleURLSchemes</key>
+-			<array>
+-				<string>sing-box</string>
+-			</array>
+-		</dict>
+-	</array>
+ 	<key>NSAppTransportSecurity</key>
+ 	<dict>
+ 		<key>NSAllowsLocalNetworking</key>
+ 		<true/>
+ 	</dict>
+-	<key>NSApplicationServices</key>
+-	<dict>
+-		<key>Advertises</key>
+-		<array>
+-			<dict>
+-				<key>NSApplicationServiceIdentifier</key>
+-				<string>sing-box:profile</string>
+-			</dict>
+-			<dict>
+-				<key>NSApplicationServiceIdentifier</key>
+-				<string>sing-box:report-transfer</string>
+-			</dict>
+-		</array>
+-	</dict>
+-	<key>NSUbiquitousContainers</key>
+-	<dict>
+-		<key>iCloud.io.nekohasekai.sfamt</key>
+-		<dict>
+-			<key>NSUbiquitousContainerIsDocumentScopePublic</key>
+-			<true/>
+-			<key>NSUbiquitousContainerName</key>
+-			<string>sing-box</string>
+-			<key>NSUbiquitousContainerSupportedFolderLevels</key>
+-			<string>Any</string>
+-		</dict>
+-	</dict>
+ 	<key>UIApplicationSceneManifest</key>
+ 	<dict>
+ 		<key>UIApplicationSupportsMultipleScenes</key>
+@@ -132,5 +91,7 @@
+ 			</dict>
+ 		</dict>
+ 	</array>
++	<key>NativeLinkKeychainAccessGroup</key>
++	<string>$(AppIdentifierPrefix)$(BASE_PACKAGE_IDENTIFIER).nativelink</string>
+ </dict>
+ </plist>
+diff --git a/SFI/NativeLinkView.swift b/SFI/NativeLinkView.swift
+new file mode 100644
+index 0000000..91ddae0
+--- /dev/null
++++ b/SFI/NativeLinkView.swift
+@@ -0,0 +1,309 @@
++import Combine
++import Foundation
++import Library
++import NetworkExtension
++import SwiftUI
++import UIKit
++
++@MainActor
++private final class NativeLinkViewModel: ObservableObject {
++    @Published var bootstrapJSON = ""
++    @Published var deviceName = "我的 iPhone"
++    @Published var state: NativeLinkState?
++    @Published var status: NEVPNStatus = .disconnected
++    @Published var busy = false
++    @Published var message: String?
++    private var profile: ExtensionProfile?
++    private var initialized = false
++
++    var connected: Bool { status == .connected || status == .reasserting }
++    var active: Bool { connected || status == .connecting || status == .disconnecting }
++
++    var statusText: String {
++        switch status {
++        case .connected: return "已连接"
++        case .reasserting: return "正在切换配置"
++        case .connecting: return "正在连接"
++        case .disconnecting: return "正在停止"
++        default: return state?.revoked == true ? "设备已停用" : "未连接"
++        }
++    }
++
++    func refresh() async {
++        do {
++            state = try NativeLinkStore.load()
++            if profile == nil, let loaded = try await ExtensionProfile.load() {
++                loaded.register()
++                profile = loaded
++            }
++            status = profile?.status ?? .disconnected
++        } catch {
++            message = safeMessage(error)
++        }
++    }
++
++    func startOnce() async {
++        guard !initialized else { return }
++        initialized = true
++        deviceName = "我的 \(UIDevice.current.model)"
++        await refresh()
++        guard state?.revoked != true else { return }
++        if state?.profileID != nil {
++            if state?.desiredRunning == true, !active { await connect() }
++            return
++        }
++        do {
++            bootstrapJSON = try NativeLinkEnrollment.embeddedBootstrap() ?? ""
++            let hasIdentity = try NativeLinkEnrollment.hasIdentity()
++            if !bootstrapJSON.isEmpty || hasIdentity {
++                await activate()
++            }
++        } catch {
++            message = safeMessage(error)
++        }
++    }
++
++    func activate() async {
++        guard !busy, !active else { return }
++        busy = true
++        message = nil
++        defer { busy = false }
++        do {
++            state = try await NativeLinkEnrollment.shared.prepare(bootstrapJSON: bootstrapJSON, name: deviceName)
++            bootstrapJSON = ""
++            try await startPreparedProfile()
++        } catch {
++            try? NativeLinkStore.setRunning(false)
++            message = safeMessage(error)
++        }
++        await refresh()
++    }
++
++    func connect() async {
++        guard !busy, !active else { return }
++        busy = true
++        message = nil
++        defer { busy = false }
++        do {
++            do {
++                state = try await NativeLinkEnrollment.shared.prepare(bootstrapJSON: nil, name: deviceName)
++            } catch {
++                // A temporary controller outage need not discard a previously
++                // validated connection. Revocation and invalid identity do.
++                let cached = try NativeLinkStore.load()
++                guard let cached, cached.profileID != nil, !cached.revoked,
++                      !cached.revision.isEmpty else { throw error }
++                switch error {
++                case NativeLinkError.revoked, NativeLinkError.unauthorized,
++                     NativeLinkError.credentials, NativeLinkError.signing:
++                    throw error
++                default:
++                    state = cached
++                    message = "暂时无法获取更新，正在使用已保存的配置。"
++                }
++            }
++            try await startPreparedProfile()
++        } catch {
++            try? NativeLinkStore.setRunning(false)
++            message = safeMessage(error)
++        }
++        await refresh()
++    }
++
++    private func startPreparedProfile() async throws {
++        guard let state = try NativeLinkStore.load(), let profileID = state.profileID else {
++            throw NativeLinkError.invalidConfig
++        }
++        if state.revoked { throw NativeLinkError.revoked }
++        await SharedPreferences.selectedProfileID.set(profileID)
++        await SharedPreferences.onDemandEnabled.set(state.autoReconnect)
++        await SharedPreferences.alwaysOn.set(false)
++        try NativeLinkStore.setRunning(true)
++        if profile == nil {
++            if try await ExtensionProfile.load() == nil { try await ExtensionProfile.install() }
++            guard let loaded = try await ExtensionProfile.load() else { throw NativeLinkError.signing }
++            loaded.register()
++            profile = loaded
++        }
++        try await profile?.start()
++        status = .connecting
++    }
++
++    func stop() async {
++        guard !busy else { return }
++        busy = true
++        defer { busy = false }
++        do {
++            // Persist first so an overlapping background fetch cannot restart.
++            try NativeLinkStore.setRunning(false)
++            await SharedPreferences.onDemandEnabled.set(false)
++            await SharedPreferences.alwaysOn.set(false)
++            try await profile?.stop()
++            message = "已停止。路由器下发配置不会自动重新开启连接。"
++        } catch {
++            message = safeMessage(error)
++        }
++        await refresh()
++    }
++
++    func setReconnect(_ enabled: Bool) async {
++        do {
++            try NativeLinkStore.setAutoReconnect(enabled)
++            if state?.desiredRunning == true {
++                await SharedPreferences.onDemandEnabled.set(enabled)
++                try await profile?.updateOnDemand(enabled: enabled, useDefaultRules: true)
++            }
++        } catch { message = safeMessage(error) }
++        await refresh()
++    }
++
++    func reset() async {
++        guard !busy, !active else { return }
++        busy = true
++        defer { busy = false }
++        do {
++            if state != nil { try NativeLinkStore.setRunning(false) }
++            await SharedPreferences.onDemandEnabled.set(false)
++            await SharedPreferences.alwaysOn.set(false)
++            try await profile?.updateOnDemand(enabled: false, useDefaultRules: true)
++            try await NativeLinkEnrollment.shared.reset()
++            state = nil
++            bootstrapJSON = ""
++            message = "请输入新激活信息。原设备记录可在路由器端删除。"
++        } catch { message = safeMessage(error) }
++    }
++
++    private func safeMessage(_ error: Error) -> String {
++        if let error = error as? NativeLinkError { return error.localizedDescription }
++        return "操作未完成，请检查系统 VPN 授权、网络连接和签名设置后重试。"
++    }
++}
++
++struct NativeLinkView: View {
++    @StateObject private var model = NativeLinkViewModel()
++    @State private var confirmReset = false
++
++    var body: some View {
++        NavigationView {
++            Form {
++                Section {
++                    Label(model.statusText, systemImage: model.connected ? "network" : "network.slash")
++                        .font(.headline)
++                    Text("由路由器为这台手机分配专属连接并管理工作模式。你可以随时停止连接。")
++                        .font(.subheadline)
++                        .foregroundStyle(.secondary)
++                }
++
++                if let state = model.state, state.profileID != nil {
++                    Section("我的路由器") {
++                        row("名称", state.routerName)
++                        row("当前配置", state.mode.title)
++                        row("应用状态", state.appliedRevision == state.revision && !state.revision.isEmpty
++                            ? "本机已应用" : "等待连接后应用")
++                        row("路由器确认", state.acknowledgedRevision == state.revision && !state.revision.isEmpty
++                            ? "已回报" : "等待回报")
++                        if let timestamp = state.lastSync {
++                            HStack {
++                                Text("上次同步")
++                                Spacer()
++                                Text(Date(timeIntervalSince1970: timestamp), style: .time)
++                                    .foregroundStyle(.secondary)
++                            }
++                        }
++                        if state.revoked {
++                            Text("路由器已停用这台设备。停止后可重新激活。")
++                                .foregroundStyle(.red)
++                        } else if let issue = state.issue {
++                            Text(issueText(issue)).font(.footnote).foregroundStyle(.secondary)
++                        }
++                        Toggle("断线后按需重连", isOn: Binding(
++                            get: { model.state?.autoReconnect ?? true },
++                            set: { enabled in Task { await model.setReconnect(enabled) } }
++                        ))
++                        .disabled(model.busy || state.revoked)
++                    }
++                    Section {
++                        if model.active {
++                            Button("停止连接", role: .destructive) { Task { await model.stop() } }
++                                .disabled(model.busy)
++                        } else {
++                            Button("连接") { Task { await model.connect() } }
++                                .disabled(model.busy || state.revoked)
++                        }
++                        Button("重新激活") { confirmReset = true }
++                            .disabled(model.busy || model.active)
++                    }
++                } else {
++                    Section("激活连接") {
++                        Text("尚未绑定路由器。部署路由器后，将生成的激活 JSON 粘贴到这里；预设激活信息的安装包会在首次打开时自动绑定。")
++                            .font(.subheadline).foregroundStyle(.secondary)
++                        TextField("设备名称", text: $model.deviceName)
++                        TextEditor(text: $model.bootstrapJSON)
++                            .font(.system(.caption, design: .monospaced))
++                            .frame(minHeight: 140)
++                            .autocorrectionDisabled()
++                            .textInputAutocapitalization(.never)
++                            .privacySensitive()
++                            .accessibilityLabel("路由器激活 JSON")
++                        Text("连接后，路由器可切换为手机使用路由器、路由器借用手机或双向模式。首次连接需要允许系统添加 VPN 配置。")
++                            .font(.footnote).foregroundStyle(.secondary)
++                        Button("激活并连接") { Task { await model.activate() } }
++                            .disabled(model.busy)
++                        if model.state != nil {
++                            Button("换用新的激活信息") { confirmReset = true }
++                                .disabled(model.busy)
++                        }
++                    }
++                }
++
++                if model.busy {
++                    Section { ProgressView("正在处理…") }
++                }
++                if let message = model.message {
++                    Section { Text(message).font(.footnote) }
++                }
++                Section("关于") {
++                    Text("NativeLink 0.1 · sing-box 1.14.7")
++                    Text("基于 SagerNet sing-box for Apple，按 GPL-3.0-or-later 提供源码。")
++                        .font(.footnote).foregroundStyle(.secondary)
++                    Link("上游开源项目", destination: URL(string: "https://github.com/SagerNet/sing-box-for-apple")!)
++                }
++            }
++            .navigationTitle("NativeLink")
++            .alert("重新激活这台手机？", isPresented: $confirmReset) {
++                Button("取消", role: .cancel) {}
++                Button("重新激活", role: .destructive) { Task { await model.reset() } }
++            } message: {
++                Text("将清除本机的连接身份，需要新的激活信息。路由器上的旧设备记录由管理员删除。")
++            }
++        }
++        .navigationViewStyle(.stack)
++        .task {
++            await model.startOnce()
++            while !Task.isCancelled {
++                do { try await Task.sleep(nanoseconds: 2 * NSEC_PER_SEC) }
++                catch { return }
++                await model.refresh()
++            }
++        }
++        .onReceive(NotificationCenter.default.publisher(for: .NEVPNStatusDidChange)) { _ in
++            Task { await model.refresh() }
++        }
++    }
++
++    private func row(_ title: String, _ value: String) -> some View {
++        HStack {
++            Text(title)
++            Spacer()
++            Text(value).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
++        }
++    }
++
++    private func issueText(_ issue: String) -> String {
++        switch issue {
++        case "pending": return "路由器正在调整接口，稍后会自动重试。"
++        case "invalid_config", "apply_failed": return "新配置未成功应用，正在保留或恢复上次可用配置。"
++        default: return "暂时无法同步路由器，连接继续使用上次已应用的配置。"
++        }
++    }
++}
+diff --git a/SFI/SFI.entitlements b/SFI/SFI.entitlements
+index e911ec6..090002e 100644
+--- a/SFI/SFI.entitlements
++++ b/SFI/SFI.entitlements
+@@ -2,25 +2,17 @@
+ <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+ <plist version="1.0">
+ <dict>
+-	<key>com.apple.developer.icloud-container-identifiers</key>
+-	<array>
+-		<string>iCloud.$(BASE_PACKAGE_IDENTIFIER)</string>
+-	</array>
+-	<key>com.apple.developer.icloud-services</key>
+-	<array>
+-		<string>CloudDocuments</string>
+-	</array>
+ 	<key>com.apple.developer.networking.networkextension</key>
+ 	<array>
+ 		<string>packet-tunnel-provider</string>
+ 	</array>
+-	<key>com.apple.developer.ubiquity-container-identifiers</key>
+-	<array>
+-		<string>iCloud.$(BASE_PACKAGE_IDENTIFIER)</string>
+-	</array>
+ 	<key>com.apple.security.application-groups</key>
+ 	<array>
+ 		<string>$(APP_GROUP_IDENTIFIER)</string>
+ 	</array>
++	<key>keychain-access-groups</key>
++	<array>
++		<string>$(AppIdentifierPrefix)$(BASE_PACKAGE_IDENTIFIER).nativelink</string>
++	</array>
+ </dict>
+ </plist>
+diff --git a/sing-box.xcodeproj/project.pbxproj b/sing-box.xcodeproj/project.pbxproj
+index e7ea49c..363b0ea 100644
+--- a/sing-box.xcodeproj/project.pbxproj
++++ b/sing-box.xcodeproj/project.pbxproj
+@@ -363,11 +363,7 @@
+ 			dstPath = "";
+ 			dstSubfolderSpec = 13;
+ 			files = (
+-				3AE396032C21A5CC00647718 /* WidgetExtension.appex in Embed Foundation Extensions */,
+ 				3AEAEE992A4F16430059612D /* Extension.appex in Embed Foundation Extensions */,
+-				3AAAFB2E2EF5218F004C69AD /* FileProviderExtension.appex in Embed Foundation Extensions */,
+-				3AF7B00D2FF10001000A0001 /* ShareExtension.appex in Embed Foundation Extensions */,
+-				3AF7B10D2FF10002000A0001 /* ActionExtension.appex in Embed Foundation Extensions */,
+ 			);
+ 			name = "Embed Foundation Extensions";
+ 			runOnlyForDeploymentPostprocessing = 0;
+@@ -526,8 +522,8 @@
+ 
+ /* Begin PBXFileReference section */
+ 		3A096F862A4ED3DE00D4A2ED /* Extension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = Extension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+-		3A3DEBE12A4FFA1A00373BF4 /* ExtensionFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ExtensionFoundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS17.0.sdk/System/Library/Frameworks/ExtensionFoundation.framework; sourceTree = DEVELOPER_DIR; };
+-		3A3DEBE62A4FFA6000373BF4 /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS17.0.sdk/System/Library/Frameworks/AppIntents.framework; sourceTree = DEVELOPER_DIR; };
++		3A3DEBE12A4FFA1A00373BF4 /* ExtensionFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ExtensionFoundation.framework; path = System/Library/Frameworks/ExtensionFoundation.framework; sourceTree = SDKROOT; };
++		3A3DEBE62A4FFA6000373BF4 /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = System/Library/Frameworks/AppIntents.framework; sourceTree = SDKROOT; };
+ 		3A4EAD102A4FEAE6005435B3 /* ApplicationLibrary.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = ApplicationLibrary.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+ 		3A6313722F0CEF3D0060A550 /* SFIUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SFIUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+ 		3A6313942F0CEF740060A550 /* SFTUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SFTUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+@@ -536,11 +532,11 @@
+ 		3A7B32312FDE1D54008C0F7F /* sfajb-roothelper */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "sfajb-roothelper"; sourceTree = BUILT_PRODUCTS_DIR; };
+ 		3AAAFB202EF5218F004C69AD /* FileProviderExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = FileProviderExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+ 		3AAAFB212EF5218F004C69AD /* UniformTypeIdentifiers.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UniformTypeIdentifiers.framework; path = System/Library/Frameworks/UniformTypeIdentifiers.framework; sourceTree = SDKROOT; };
+-		3AAAFE162EF52772004C69AD /* FileProvider.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = FileProvider.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.2.sdk/System/Library/Frameworks/FileProvider.framework; sourceTree = DEVELOPER_DIR; };
++		3AAAFE162EF52772004C69AD /* FileProvider.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = FileProvider.framework; path = System/Library/Frameworks/FileProvider.framework; sourceTree = SDKROOT; };
+ 		3ABA46D22A6A32A100D8366B /* Messages.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Messages.framework; path = Library/Frameworks/Messages.framework; sourceTree = DEVELOPER_DIR; };
+ 		3AC03B962A72BF3300B7946F /* sing-box.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "sing-box.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+-		3AC6CFB92FC07A7500F5B0AE /* libresolv.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libresolv.tbd; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.4.sdk/usr/lib/libresolv.tbd; sourceTree = DEVELOPER_DIR; };
+-		3AC6CFC82FC07C3000F5B0AE /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.4.sdk/System/Library/Frameworks/SystemConfiguration.framework; sourceTree = DEVELOPER_DIR; };
++		3AC6CFB92FC07A7500F5B0AE /* libresolv.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libresolv.tbd; path = usr/lib/libresolv.tbd; sourceTree = SDKROOT; };
++		3AC6CFC82FC07C3000F5B0AE /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
+ 		3AC72A2E2EED94DD0039DEA4 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
+ 		3AC72A302EED94F60039DEA4 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = Platforms/AppleTVOS.platform/Developer/SDKs/AppleTVOS26.2.sdk/System/Library/Frameworks/SystemConfiguration.framework; sourceTree = DEVELOPER_DIR; };
+ 		3AE171992A8128DD00393060 /* TVExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = TVExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+@@ -553,7 +549,7 @@
+ 		3AE595AE2F08D00000C13426 /* HelperService/LaunchDaemons/io.nekohasekai.sfamt.helper.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = HelperService/LaunchDaemons/io.nekohasekai.sfamt.helper.plist; sourceTree = "<group>"; };
+ 		3AE595AF2F08D00000C13426 /* UserHelper/LaunchAgents/io.nekohasekai.sfamt.userhelper.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = UserHelper/LaunchAgents/io.nekohasekai.sfamt.userhelper.plist; sourceTree = "<group>"; };
+ 		3AEC20DB2A4599D000A63465 /* Libbox.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Libbox.xcframework; sourceTree = "<group>"; };
+-		3AEC20F32A459AB400A63465 /* sing-box.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "sing-box.app"; sourceTree = BUILT_PRODUCTS_DIR; };
++		3AEC20F32A459AB400A63465 /* NativeLink.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NativeLink.app; sourceTree = BUILT_PRODUCTS_DIR; };
+ 		3AEC21092A459B1900A63465 /* sing-box.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "sing-box.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+ 		3AEC211D2A459B4700A63465 /* Library.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Library.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+ 		3AEECBF12A6DF40A006A0E0C /* io.nekohasekai.sfamt.system.systemextension */ = {isa = PBXFileReference; explicitFileType = "wrapper.system-extension"; includeInIndex = 0; path = io.nekohasekai.sfamt.system.systemextension; sourceTree = BUILT_PRODUCTS_DIR; };
+@@ -1009,7 +1005,7 @@
+ 		3AEC20C72A45991900A63465 /* Products */ = {
+ 			isa = PBXGroup;
+ 			children = (
+-				3AEC20F32A459AB400A63465 /* sing-box.app */,
++				3AEC20F32A459AB400A63465 /* NativeLink.app */,
+ 				3AEC21092A459B1900A63465 /* sing-box.app */,
+ 				3AEC211D2A459B4700A63465 /* Library.framework */,
+ 				3A77016D2A4E6B34008F031F /* IntentsExtension.appex */,
+@@ -1355,7 +1351,6 @@
+ 				3AEC20F12A459AB400A63465 /* Resources */,
+ 				3A44BB782A4DC17000E4C9F8 /* Embed Foundation Extensions */,
+ 				3A9759222A4EB69C00E4404B /* Embed Frameworks */,
+-				3A8655172A4FA26600B7181F /* Embed ExtensionKit Extensions */,
+ 			);
+ 			buildRules = (
+ 			);
+@@ -1363,12 +1358,7 @@
+ 				3AEC21382A459E0A00A63465 /* PBXTargetDependency */,
+ 				3A44BB7F2A4DC1D800E4C9F8 /* PBXTargetDependency */,
+ 				3AEAEE9B2A4F16430059612D /* PBXTargetDependency */,
+-				3A8655162A4FA26600B7181F /* PBXTargetDependency */,
+ 				3A4EAD3A2A4FEC20005435B3 /* PBXTargetDependency */,
+-				3AE396022C21A5CC00647718 /* PBXTargetDependency */,
+-				3AAAFB2D2EF5218F004C69AD /* PBXTargetDependency */,
+-				3AF7B0102FF10001000A0001 /* PBXTargetDependency */,
+-				3AF7B1102FF10002000A0001 /* PBXTargetDependency */,
+ 			);
+ 			fileSystemSynchronizedGroups = (
+ 				3ADDCEB42E8B723B009ACE1D /* SFI */,
+@@ -1379,7 +1369,7 @@
+ 				3A2E87FA2ED5ABDA00644195 /* TreeSitterJSON5Runestone */,
+ 			);
+ 			productName = SFI;
+-			productReference = 3AEC20F32A459AB400A63465 /* sing-box.app */;
++			productReference = 3AEC20F32A459AB400A63465 /* NativeLink.app */;
+ 			productType = "com.apple.product-type.application";
+ 		};
+ 		3AEC21082A459B1900A63465 /* SFM */ = {
+@@ -2186,7 +2176,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = Extension/Info.plist;
+@@ -2226,7 +2216,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = Extension/Info.plist;
+@@ -2345,7 +2335,7 @@
+ 			buildSettings = {
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				IPHONEOS_DEPLOYMENT_TARGET = 26.2;
+ 				MARKETING_VERSION = 1.0;
+@@ -2367,7 +2357,7 @@
+ 			buildSettings = {
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				IPHONEOS_DEPLOYMENT_TARGET = 26.2;
+ 				MARKETING_VERSION = 1.0;
+@@ -2390,7 +2380,7 @@
+ 			buildSettings = {
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				MARKETING_VERSION = 1.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(BASE_PACKAGE_IDENTIFIER).SFTUITests";
+@@ -2412,7 +2402,7 @@
+ 			buildSettings = {
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				MARKETING_VERSION = 1.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(BASE_PACKAGE_IDENTIFIER).SFTUITests";
+@@ -2435,7 +2425,7 @@
+ 			buildSettings = {
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				MACOSX_DEPLOYMENT_TARGET = 26.2;
+ 				MARKETING_VERSION = 1.0;
+@@ -2456,7 +2446,7 @@
+ 			buildSettings = {
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				MACOSX_DEPLOYMENT_TARGET = 26.2;
+ 				MARKETING_VERSION = 1.0;
+@@ -2479,7 +2469,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = IntentsExtension/Info.plist;
+ 				INFOPLIST_KEY_CFBundleDisplayName = IntentsExtension;
+@@ -2518,7 +2508,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = IntentsExtension/Info.plist;
+ 				INFOPLIST_KEY_CFBundleDisplayName = IntentsExtension;
+@@ -2609,7 +2599,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = FileProviderExtension/Info.plist;
+ 				INFOPLIST_KEY_CFBundleDisplayName = FileProviderExtension;
+@@ -2642,7 +2632,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = FileProviderExtension/Info.plist;
+ 				INFOPLIST_KEY_CFBundleDisplayName = FileProviderExtension;
+@@ -2676,7 +2666,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = SFT/SFT.entitlements;
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 2;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_PREVIEWS = YES;
+ 				GCC_C_LANGUAGE_STANDARD = gnu11;
+ 				GENERATE_INFOPLIST_FILE = YES;
+@@ -2712,7 +2702,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = SFT/SFT.entitlements;
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 2;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_PREVIEWS = YES;
+ 				GCC_C_LANGUAGE_STANDARD = gnu11;
+ 				GENERATE_INFOPLIST_FILE = YES;
+@@ -2748,7 +2738,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = TVExtension/Info.plist;
+ 				INFOPLIST_KEY_CFBundleDisplayName = TVExtension;
+@@ -2784,7 +2774,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = TVExtension/Info.plist;
+ 				INFOPLIST_KEY_CFBundleDisplayName = TVExtension;
+@@ -2823,7 +2813,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = WidgetExtension/Info.plist;
+ 				INFOPLIST_KEY_CFBundleDisplayName = WidgetExtension;
+@@ -2854,7 +2844,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = WidgetExtension/Info.plist;
+ 				INFOPLIST_KEY_CFBundleDisplayName = WidgetExtension;
+@@ -2886,7 +2876,7 @@
+ 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
+ 				ENABLE_RESOURCE_ACCESS_CALENDARS = NO;
+@@ -2927,7 +2917,7 @@
+ 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
+ 				ENABLE_RESOURCE_ACCESS_CALENDARS = NO;
+@@ -2965,7 +2955,7 @@
+ 				ALWAYS_SEARCH_USER_PATHS = NO;
+ 				APP_GROUP_IDENTIFIER = "group.$(BASE_PACKAGE_IDENTIFIER)";
+ 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+-				BASE_PACKAGE_IDENTIFIER = io.nekohasekai.sfamt;
++				BASE_PACKAGE_IDENTIFIER = net.example.nativelink;
+ 				CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED = YES;
+ 				CLANG_ANALYZER_NONNULL = YES;
+ 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+@@ -3035,7 +3025,7 @@
+ 				ALWAYS_SEARCH_USER_PATHS = NO;
+ 				APP_GROUP_IDENTIFIER = "group.$(BASE_PACKAGE_IDENTIFIER)";
+ 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+-				BASE_PACKAGE_IDENTIFIER = io.nekohasekai.sfamt;
++				BASE_PACKAGE_IDENTIFIER = net.example.nativelink;
+ 				CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED = YES;
+ 				CLANG_ANALYZER_NONNULL = YES;
+ 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+@@ -3100,18 +3090,18 @@
+ 				CODE_SIGN_ENTITLEMENTS = SFI/SFI.entitlements;
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 11;
++				CURRENT_PROJECT_VERSION = 1;
+ 				DEVELOPMENT_ASSET_PATHS = "";
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_PREVIEWS = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = SFI/Info.plist;
+-				INFOPLIST_KEY_CFBundleDisplayName = "sing-box";
++				INFOPLIST_KEY_CFBundleDisplayName = NativeLink;
+ 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+ 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+ 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+ 				INFOPLIST_KEY_NSCameraUsageDescription = "Camera access is required to scan QR codes for importing profiles.";
+-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "As a universal proxy platform, sing-box configures routing according to your configuration.";
++				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "NativeLink connects to your router and applies its selected network mode.";
+ 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+ 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+ 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+@@ -3122,10 +3112,10 @@
+ 					"$(inherited)",
+ 					"@executable_path/Frameworks",
+ 				);
+-				MARKETING_VERSION = 1.14.10;
++				MARKETING_VERSION = 0.1.0;
+ 				OTHER_CODE_SIGN_FLAGS = "--deep";
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(BASE_PACKAGE_IDENTIFIER)";
+-				PRODUCT_NAME = "sing-box";
++				PRODUCT_NAME = NativeLink;
+ 				PROVISIONING_PROFILE_SPECIFIER = "";
+ 				SDKROOT = iphoneos;
+ 				SWIFT_EMIT_LOC_STRINGS = YES;
+@@ -3143,18 +3133,18 @@
+ 				CODE_SIGN_ENTITLEMENTS = SFI/SFI.entitlements;
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 11;
++				CURRENT_PROJECT_VERSION = 1;
+ 				DEVELOPMENT_ASSET_PATHS = "";
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_PREVIEWS = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = SFI/Info.plist;
+-				INFOPLIST_KEY_CFBundleDisplayName = "sing-box";
++				INFOPLIST_KEY_CFBundleDisplayName = NativeLink;
+ 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+ 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+ 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+ 				INFOPLIST_KEY_NSCameraUsageDescription = "Camera access is required to scan QR codes for importing profiles.";
+-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "As a universal proxy platform, sing-box configures routing according to your configuration.";
++				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "NativeLink connects to your router and applies its selected network mode.";
+ 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+ 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+ 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+@@ -3165,10 +3155,10 @@
+ 					"$(inherited)",
+ 					"@executable_path/Frameworks",
+ 				);
+-				MARKETING_VERSION = 1.14.10;
++				MARKETING_VERSION = 0.1.0;
+ 				OTHER_CODE_SIGN_FLAGS = "--deep";
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(BASE_PACKAGE_IDENTIFIER)";
+-				PRODUCT_NAME = "sing-box";
++				PRODUCT_NAME = NativeLink;
+ 				PROVISIONING_PROFILE_SPECIFIER = "";
+ 				SDKROOT = iphoneos;
+ 				SWIFT_EMIT_LOC_STRINGS = YES;
+@@ -3189,7 +3179,7 @@
+ 				COMBINE_HIDPI_IMAGES = YES;
+ 				CURRENT_PROJECT_VERSION = 395;
+ 				DEAD_CODE_STRIPPING = YES;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				ENABLE_PREVIEWS = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+@@ -3228,7 +3218,7 @@
+ 				COMBINE_HIDPI_IMAGES = YES;
+ 				CURRENT_PROJECT_VERSION = 395;
+ 				DEAD_CODE_STRIPPING = YES;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				ENABLE_PREVIEWS = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+@@ -3267,7 +3257,7 @@
+ 				CURRENT_PROJECT_VERSION = 1;
+ 				DEAD_CODE_STRIPPING = YES;
+ 				DEFINES_MODULE = YES;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				DYLIB_COMPATIBILITY_VERSION = 1;
+ 				DYLIB_CURRENT_VERSION = 1;
+ 				DYLIB_INSTALL_NAME_BASE = "@rpath";
+@@ -3315,7 +3305,7 @@
+ 				CURRENT_PROJECT_VERSION = 1;
+ 				DEAD_CODE_STRIPPING = YES;
+ 				DEFINES_MODULE = YES;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				DYLIB_COMPATIBILITY_VERSION = 1;
+ 				DYLIB_CURRENT_VERSION = 1;
+ 				DYLIB_INSTALL_NAME_BASE = "@rpath";
+@@ -3361,7 +3351,7 @@
+ 				CODE_SIGN_STYLE = Manual;
+ 				CURRENT_PROJECT_VERSION = 10;
+ 				DEVELOPMENT_TEAM = "";
+-				"DEVELOPMENT_TEAM[sdk=macosx*]" = P8XK3KHB48;
++				"DEVELOPMENT_TEAM[sdk=macosx*]" = "";
+ 				ENABLE_APP_SANDBOX = YES;
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
+@@ -3409,7 +3399,7 @@
+ 				CODE_SIGN_STYLE = Manual;
+ 				CURRENT_PROJECT_VERSION = 10;
+ 				DEVELOPMENT_TEAM = "";
+-				"DEVELOPMENT_TEAM[sdk=macosx*]" = P8XK3KHB48;
++				"DEVELOPMENT_TEAM[sdk=macosx*]" = "";
+ 				ENABLE_APP_SANDBOX = YES;
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
+@@ -3461,7 +3451,7 @@
+ 				COMBINE_HIDPI_IMAGES = YES;
+ 				CURRENT_PROJECT_VERSION = 10;
+ 				DEVELOPMENT_TEAM = "";
+-				"DEVELOPMENT_TEAM[sdk=macosx*]" = P8XK3KHB48;
++				"DEVELOPMENT_TEAM[sdk=macosx*]" = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				ENABLE_PREVIEWS = YES;
+ 				GCC_C_LANGUAGE_STANDARD = gnu11;
+@@ -3503,7 +3493,7 @@
+ 				COMBINE_HIDPI_IMAGES = YES;
+ 				CURRENT_PROJECT_VERSION = 10;
+ 				DEVELOPMENT_TEAM = "";
+-				"DEVELOPMENT_TEAM[sdk=macosx*]" = P8XK3KHB48;
++				"DEVELOPMENT_TEAM[sdk=macosx*]" = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				ENABLE_PREVIEWS = YES;
+ 				GCC_C_LANGUAGE_STANDARD = gnu11;
+@@ -3616,7 +3606,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = ShareExtension/Info.plist;
+@@ -3656,7 +3646,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = ShareExtension/Info.plist;
+@@ -3697,7 +3687,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = ActionExtension/Info.plist;
+ 				INFOPLIST_KEY_CFBundleDisplayName = "Send with Taildrop";
+@@ -3735,7 +3725,7 @@
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = ActionExtension/Info.plist;
+ 				INFOPLIST_KEY_CFBundleDisplayName = "Send with Taildrop";
+@@ -3773,7 +3763,7 @@
+ 				CODE_SIGN_IDENTITY = "Developer ID Application";
+ 				CODE_SIGN_STYLE = Manual;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = ShareExtension.System/Info.plist;
+@@ -3809,7 +3799,7 @@
+ 				CODE_SIGN_IDENTITY = "Developer ID Application";
+ 				CODE_SIGN_STYLE = Manual;
+ 				CURRENT_PROJECT_VERSION = 1;
+-				DEVELOPMENT_TEAM = P8XK3KHB48;
++				DEVELOPMENT_TEAM = "";
+ 				ENABLE_HARDENED_RUNTIME = YES;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				INFOPLIST_FILE = ShareExtension.System/Info.plist;
+diff --git a/sing-box.xcodeproj/xcshareddata/xcschemes/SFI.xcscheme b/sing-box.xcodeproj/xcshareddata/xcschemes/SFI.xcscheme
+index afd854a..864c0a9 100644
+--- a/sing-box.xcodeproj/xcshareddata/xcschemes/SFI.xcscheme
++++ b/sing-box.xcodeproj/xcshareddata/xcschemes/SFI.xcscheme
+@@ -16,7 +16,7 @@
+             <BuildableReference
+                BuildableIdentifier = "primary"
+                BlueprintIdentifier = "3AEC20F22A459AB400A63465"
+-               BuildableName = "sing-box.app"
++               BuildableName = "NativeLink.app"
+                BlueprintName = "SFI"
+                ReferencedContainer = "container:sing-box.xcodeproj">
+             </BuildableReference>
+@@ -58,7 +58,7 @@
+          <BuildableReference
+             BuildableIdentifier = "primary"
+             BlueprintIdentifier = "3AEC20F22A459AB400A63465"
+-            BuildableName = "sing-box.app"
++            BuildableName = "NativeLink.app"
+             BlueprintName = "SFI"
+             ReferencedContainer = "container:sing-box.xcodeproj">
+          </BuildableReference>
+@@ -75,7 +75,7 @@
+          <BuildableReference
+             BuildableIdentifier = "primary"
+             BlueprintIdentifier = "3AEC20F22A459AB400A63465"
+-            BuildableName = "sing-box.app"
++            BuildableName = "NativeLink.app"
+             BlueprintName = "SFI"
+             ReferencedContainer = "container:sing-box.xcodeproj">
+          </BuildableReference>
+diff --git a/SFI/nativelink-template.json b/SFI/nativelink-template.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..79e355afe5d30bf501dc5b32302463932c919092
+--- /dev/null
++++ b/SFI/nativelink-template.json
+@@ -0,0 +1,10 @@
++{
++  "schema_version": 1,
++  "product": "NativeLink",
++  "platform": "ios",
++  "template_protocol": "nativelink-bootstrap-v1",
++  "bootstrap_resource": "router-bootstrap.json",
++  "supports_router_ca": true,
++  "core_commit": "36c518d82febfc36a2ce65ab5557ab14948e9afa",
++  "client_commit": "47bb90d8fd129e6872772fc70e9f401ef62f41b4"
++}

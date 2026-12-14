@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+<title>NativeLink · 手机线路与安装包</title>
+<style>
+:root{color-scheme:light;font:15px/1.55 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1a293d;background:#f3f6fa}*{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:auto;padding:36px 24px}header{display:flex;gap:20px;align-items:center;justify-content:space-between;margin-bottom:26px}h1{font-size:28px;letter-spacing:-.8px;margin:0}h2{font-size:16px;margin:0 0 6px}.sub{color:#64748b;margin:5px 0 0}.tag{font-size:12px;color:#2563eb;font-weight:650;letter-spacing:2px}button,select{font:inherit;border-radius:8px;border:1px solid #cbd5e1;padding:9px 14px;background:#fff;color:#203047;cursor:pointer}button.primary{background:#1761d2;color:#fff;border-color:#1761d2}button:disabled{opacity:.5;cursor:wait}.intro{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:22px 0}.intro article,.panel{background:#fff;border:1px solid #e1e7ef;border-radius:12px;padding:18px}.intro p{font-size:13px;margin:0;color:#64748b}.panel{padding:0;overflow:hidden}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:800px;text-align:left}th{color:#64748b;font-size:13px;background:#fafbfd;font-weight:600}th,td{padding:16px;border-bottom:1px solid #edf1f6}tbody tr:last-child td{border-bottom:0}.name{font-weight:650}.muted{font-size:12px;color:#64748b}.ops{display:flex;gap:6px;align-items:center}.ops select{max-width:195px}.pill{font-size:12px;padding:4px 8px;border-radius:20px;background:#eef4ff;color:#245ab2;display:inline-block}.pill.done{background:#e8f7ef;color:#22764d}.pill.error{background:#fff0ed;color:#b94a31}#message{min-height:25px;white-space:pre-wrap;color:#56677f;margin:12px 0}.empty{text-align:center;padding:44px;color:#64748b}.foot{font-size:13px;color:#64748b;margin-top:16px}.danger{color:#ad3c3c;border-color:#e6c5c5}a{color:#1761d2}@media(max-width:720px){main{padding:24px 14px}header{align-items:flex-start;flex-wrap:wrap}.intro{grid-template-columns:1fr}.intro article{padding:14px}h1{font-size:24px}}
+</style>
+<link rel="stylesheet" href="/nativelink-build.css">
+</head>
+<body><main>
+<header><div><div class="tag">NATIVELINK</div><h1>手机线路与安装包</h1><p class="sub">管理手机出口，生成路由器固件和绑定这台路由器的手机安装包。</p></div><a href="/" target="_top">返回爱快后台</a></header>
+<nav class="tabs" role="tablist" aria-label="NativeLink 功能">
+<button id="tab-devices" role="tab" aria-controls="phone-panel" aria-selected="true">手机线路</button>
+<button id="tab-build" role="tab" aria-controls="build-panel" aria-selected="false" tabindex="-1">固件与 App 安装包</button>
+</nav>
+<section id="phone-panel" role="tabpanel" aria-labelledby="tab-devices">
+<section class="build-card" aria-labelledby="setup-title">
+<div class="section-head"><h2 id="setup-title">首次手机接入设置</h2><button id="setup-refresh" type="button">读取当前设置</button></div>
+<p id="setup-message" class="build-message" role="status" aria-live="polite">正在读取路由器接入设置…</p>
+<form id="setup-form" autocomplete="off">
+<div class="field"><label for="setup-api-url">手机访问本路由器的 HTTPS 地址</label><input id="setup-api-url" type="url" maxlength="512" placeholder="https://你的公网IP或域名:19443" autocomplete="off" spellcheck="false" required><p class="field-help">手机需要从外部网络访问这个地址。本机服务监听 TCP 19443；外部使用不同端口时，需要将该端口映射到路由器的 19443。</p></div>
+<div class="field"><label for="setup-endpoint">WireGuard 公网 IPv4</label><input id="setup-endpoint" type="text" maxlength="15" placeholder="填写路由器可达的公网 IPv4" autocomplete="off" spellcheck="false" inputmode="decimal" required><p class="field-help">若上方填的是公网 IPv4，一般填同一个地址；使用域名时填它对应的可达 IPv4。</p></div>
+<div class="actions"><button id="setup-save" class="primary" type="submit" disabled>保存并启动手机接入</button><span id="setup-state" class="muted">尚未读取</span></div>
+<p class="foot">首次设置会在路由器本机生成该地址的 HTTPS 证书。HTTPS 接入端口和分配给手机接口的 WireGuard UDP 端口都需从手机网络可达。已配置的信息在此只读，“启动接入服务”沿用原设置，保留已注册手机的身份与证书。</p>
+</form>
+</section>
+<div class="section-head"><h2>手机线路管理</h2><button id="refresh" class="primary">刷新设备</button></div>
+<section class="intro" aria-label="工作模式说明">
+<article><h2>手机使用路由器</h2><p>手机的流量通过路由器上网，路由器不能借用该手机的网络。</p></article>
+<article><h2>路由器借用手机</h2><p>手机继续使用自己的网络。你可以在分流规则中选择该手机对应的 WG 接口。</p></article>
+<article><h2>双向使用</h2><p>手机和路由器互相使用对方出口，按连接方向处理流量。</p></article>
+</section>
+<p id="message" role="status">先登录爱快管理后台，再刷新设备列表。</p>
+<section class="panel"><div class="scroll"><table><thead><tr><th>设备</th><th>路由器接口</th><th>配置状态</th><th>最近联系</th><th>用途与操作</th></tr></thead><tbody id="devices"><tr><td colspan="5" class="empty">设备列表尚未读取</td></tr></tbody></table></div></section>
+<p class="foot">“配置已应用”表示客户端确认核心已加载该配置，不代表实时网络测速或 WireGuard 握手结果。手机停止或离线时，新的配置会等待下次连接。</p>
+<p class="foot"><a href="/" target="_top">返回爱快后台</a> · 在分流页面选择对应 WG 接口，指定哪些 VLAN、IP、域名或端口使用该手机线路。</p>
+</section>
+<section id="build-panel" role="tabpanel" aria-labelledby="tab-build" hidden>
+<div class="section-head"><div><h2 id="build-heading">路由器固件编译</h2><p id="build-description" class="sub">由已配置的 Linux 构建机生成升级包和安装镜像。</p></div><button id="build-refresh">刷新任务</button></div>
+<div class="field"><label for="build-target">生成目标</label><select id="build-target"><option value="router">路由器固件 · BIN / IMG</option><option value="android">Android 手机 · APK</option><option value="ios">iPhone / iPad · IPA</option></select><p class="field-help">三个目标分别保存构建服务连接。手机安装包使用已验证的 NativeLink 定制模板，写入本路由器的激活信息后重新签名。</p></div>
+<p id="build-message" class="build-message" role="status" aria-live="polite">读取构建机配置后，即可发起任务。</p>
+<section class="build-card" aria-labelledby="builder-title">
+<div class="section-head"><h3 id="builder-title">构建机连接</h3><span id="builder-state" class="pill">尚未读取</span></div>
+<form id="builder-form" autocomplete="off">
+<div class="field"><label for="builder-url">构建机 HTTPS 地址</label><input id="builder-url" type="url" placeholder="https://build.example.com:9444" spellcheck="false" autocomplete="off" maxlength="512" required><p class="field-help">填写构建服务的地址，包含实际使用的端口。</p></div>
+<div class="field"><label for="builder-token">访问令牌</label><input id="builder-token" type="password" placeholder="输入构建机生成的 64 位令牌" autocomplete="new-password" spellcheck="false" maxlength="64"><p id="builder-token-help" class="field-help">令牌保存后不会回显。地址不变时，留空可保留原令牌。</p></div>
+<details class="ca-settings"><summary>证书设置</summary><div class="field"><label for="builder-ca">私有 CA 证书（可选）</label><textarea id="builder-ca" rows="5" placeholder="-----BEGIN CERTIFICATE-----" autocomplete="off" spellcheck="false" maxlength="24576"></textarea><p id="builder-ca-help" class="field-help">使用受信任的公开证书时留空。使用私有 CA 时，粘贴 PEM 证书；浏览器也需要信任该 CA 才能下载固件。</p></div><label id="builder-ca-clear-label" class="checkline" hidden><input id="builder-ca-clear" type="checkbox">清除已保存的私有 CA，改用系统信任的证书</label></details>
+<div class="actions"><button id="builder-save" class="primary" type="submit">保存构建机</button><span id="build-recipe" class="muted">构建配方尚未读取</span></div>
+</form>
+</section>
+<section class="build-card" aria-labelledby="start-title">
+<h3 id="start-title">新建构建</h3>
+<form id="build-start-form">
+<div class="field"><label for="build-label">版本标记</label><input id="build-label" type="text" maxlength="48" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,47}" spellcheck="false" autocomplete="off" required><p class="field-help">可使用英文字母、数字、短横线和下划线。用于区分每次生成的安装包。</p></div>
+<div id="mobile-activation" hidden><div class="field"><label for="build-activation">手机激活方式</label><select id="build-activation"><option value="router" id="activation-router">绑定本路由器（单台手机）</option><option value="generic">通用安装包（首次打开后激活）</option></select><p id="activation-help" class="field-help"></p></div><div id="activation-mode-field" class="field"><label for="build-mode">首次连接用途</label><select id="build-mode"><option value="lend">路由器借用手机网络</option><option value="access">手机使用路由器网络</option><option value="both">双向使用</option></select><p class="field-help">手机激活后，仍可在“手机线路”页面切换用途或停用该手机。</p></div></div>
+<div class="actions"><button id="build-start" class="primary" type="submit" disabled>开始编译固件</button><button id="build-abandon" type="button" hidden>结束本次提交重试</button><span id="build-artifact-note" class="muted">产物：升级 BIN、安装 IMG.GZ、源码与校验清单</span></div>
+<p id="build-submit-note" class="foot">完成签名、打包和验收后，任务中会显示可下载的文件。升级固件仍在爱快“升级”页面操作。</p>
+</form>
+</section>
+<section class="build-card jobs-card" aria-labelledby="jobs-title">
+<div class="section-head"><h3 id="jobs-title">最近构建任务</h3><span class="muted">手动刷新状态与日志</span></div>
+<div class="scroll"><table class="jobs"><thead><tr><th>版本标记</th><th>任务状态</th><th>当前阶段</th><th>更新时间</th><th>详情</th></tr></thead><tbody id="build-jobs"><tr><td colspan="5" class="empty">尚未读取任务</td></tr></tbody></table></div>
+</section>
+<section id="build-detail" class="build-card" aria-labelledby="detail-title" hidden>
+<div class="section-head"><div><h3 id="detail-title">任务详情</h3><p id="detail-id" class="muted"></p></div><button id="build-detail-refresh">刷新状态与日志</button></div>
+<p id="detail-summary" class="build-message"></p><p id="detail-error" class="build-error" hidden></p>
+<h4>构建产物</h4><div id="build-artifacts" class="artifacts"></div>
+<div class="section-head log-heading"><h4>构建日志</h4><div class="actions"><button id="build-log-reset">从头读取</button><button id="build-log-next">读取后续日志</button></div></div>
+<p id="build-log-note" class="muted"></p><pre id="build-log" tabindex="0" aria-label="构建日志">尚未读取日志</pre>
+</section>
+<p class="foot">任务在构建机上继续执行，关闭本页不会取消任务。手机接入地址尚未部署时，可以编译路由器固件或生成通用待激活 App；有了公网 IP / 域名与 HTTPS 证书后，再生成绑定安装包。手机首次连接仍需确认系统 VPN 授权。</p>
+</section>
+<noscript><p class="build-message">此页面需要启用 JavaScript 才能读取状态和操作。</p></noscript>
+</main>
+<script>
+'use strict';
+const labels={access:'手机使用路由器',lend:'路由器借用手机',both:'双向使用'};
+const stateNames={provisioning:'正在配置',failed:'配置失败，可重试',revoking:'撤销处理中，可重试',revoked:'已撤销',ready:'等待手机应用'};
+const list=document.getElementById('devices'),message=document.getElementById('message');
+let busy=false;
+function element(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;}
+async function call(action,param){
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),70000);
+ try{const r=await fetch('/Action/call',{method:'POST',credentials:'same-origin',redirect:'error',headers:{'Content-Type':'application/json'},body:JSON.stringify({func_name:'nativelink',action,param}),signal:controller.signal});if(!r.ok)throw new Error('管理请求失败，请检查登录状态');const d=await r.json();if(d.Result!==30000)throw new Error('操作未完成，请检查登录权限、NativeLink 服务和设备状态');return d.Data;}finally{clearTimeout(timer);}
+}
+async function refresh(){if(busy)return;busy=true;document.getElementById('refresh').disabled=true;try{const data=await call('show',{TYPE:'devices'});if(!Array.isArray(data))throw new Error('设备列表格式无效');render(data);message.textContent='已读取设备状态。';}catch(e){message.textContent=e.message;}finally{busy=false;document.getElementById('refresh').disabled=false;}}
+async function change(row,action,mode,button){
+ if(busy)return;
+ if(action==='revoke'&&!window.confirm('撤销这台设备的连接？撤销后需要新的激活配置才能重新加入。'))return;
+ busy=true;button.disabled=true;message.textContent='正在应用路由器设置…';
+ try{const param={device_id:row.id};if(mode)param.mode=mode;await call(action,param);message.textContent=action==='edit'?'路由器设置已更新，等待手机领取并确认。':'路由器操作完成。';}catch(e){message.textContent=e.message;}finally{busy=false;button.disabled=false;}
+ try{const data=await call('show',{TYPE:'devices'});if(Array.isArray(data))render(data);}catch(e){message.textContent+=' 请手动刷新设备。';}
+}
+function render(rows){
+ list.replaceChildren();if(rows.length===0){const tr=element('tr'),td=element('td','还没有手机注册。部署连接地址并为手机生成激活配置后，它会出现在这里。','empty');td.colSpan=5;tr.append(td);list.append(tr);return;}
+ for(const row of rows){const tr=element('tr'),name=element('td');name.append(element('div',row.name,'name'),element('div',row.platform+' · '+row.id.slice(0,8),'muted'));tr.append(name,element('td',row.interface||'待创建'));
+ const status=element('td'),text=row.status==='ready'&&row.applied?'配置已应用':stateNames[row.status]||row.status;status.append(element('span',text,'pill '+(row.applied?'done':['failed','revoking'].includes(row.status)?'error':'')));tr.append(status,element('td',row.last_seen?new Date(row.last_seen*1000).toLocaleString():'尚未联系'));
+ const cell=element('td'),ops=element('div',undefined,'ops');if(!['revoked','revoking'].includes(row.status)){const select=element('select');select.setAttribute('aria-label','选择 '+row.name+' 的用途');for(const [value,label]of Object.entries(labels)){const option=element('option',label);option.value=value;select.append(option);}select.value=row.mode;const apply=element('button','应用');apply.onclick=()=>change(row,'edit',select.value,apply);ops.append(select,apply);const revoke=element('button','撤销','danger');revoke.onclick=()=>change(row,'revoke',null,revoke);ops.append(revoke);}
+ if(['failed','provisioning','revoking'].includes(row.status)){const retry=element('button','重试');retry.onclick=()=>change(row,'retry',null,retry);ops.append(retry);}cell.append(ops);tr.append(cell);list.append(tr);}
+}
+document.getElementById('refresh').onclick=refresh;
+</script><script src="/nativelink-build.js"></script></body></html>

@@ -1,0 +1,1742 @@
+diff --git a/.gitignore b/.gitignore
+index 0d612184a3cd693ecad182900b495e111581ca63..0d10c95b71f83f189dbcbc022cffdb700f3180d9 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -13,3 +13,6 @@ local.properties
+ /service-account-credentials.json
+ /CLAUDE.md
+ /.claude/
++app/src/main/assets/router-bootstrap.json
++app/nativelink-release.keystore
++nativelink-signing.properties
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -68,17 +68,18 @@
+     }
+ 
+     defaultConfig {
+-        applicationId = "io.nekohasekai.sfa"
++        applicationId = providers.gradleProperty("nativeLinkApplicationId").orElse("com.nativerouting.nativelink").get()
++        require(applicationId != "io.nekohasekai.sfa") { "NativeLink must use a distinct application ID" }
+         minSdk = 24
+         targetSdk = 37
+         versionCode = getVersionProps("VERSION_CODE").toInt()
+         versionName = getVersionProps("VERSION_NAME")
+-        base.archivesName.set("SFA-${versionName}")
++        base.archivesName.set("NativeLink-${versionName}")
+     }
+ 
+     signingConfigs {
+         create("release") {
+-            storeFile = file("release.keystore")
++            storeFile = file(getProps("NATIVELINK_KEYSTORE").ifBlank { "nativelink-release.keystore" })
+             storePassword = getProps("KEYSTORE_PASS")
+             keyAlias = getProps("ALIAS_NAME")
+             keyPassword = getProps("ALIAS_PASS")
+@@ -94,7 +95,9 @@
+         release {
+             isMinifyEnabled = true
+             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+-            signingConfig = signingConfigs.getByName("release")
++            // An unsigned release template is input to the private packaging worker.
++            // It is never presented as an installable APK until that worker signs it.
++            signingConfig = if (providers.gradleProperty("nativeLinkTemplate").orNull == "true") null else signingConfigs.getByName("release")
+             vcsInfo.include = false
+         }
+     }
+@@ -108,7 +111,8 @@
+         create("play")
+         create("other")
+         create("otherLegacy") {
+-            minSdk = 21
++            // NativeLink encrypted device identity uses Android Keystore AES-GCM.
++            minSdk = 24
+         }
+     }
+ 
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index bdf7c9d187cef55c10bee7af6073b16ffd883e94..f4785a0c9e16fe50a929b36bf04c2321d5f726c3 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -12,6 +12,7 @@
+         android:required="false" />
+ 
+     <uses-permission android:name="android.permission.INTERNET" />
++    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+@@ -36,29 +37,36 @@
+ 
+     <application
+         android:name=".Application"
+-        android:allowBackup="true"
++        android:allowBackup="false"
+         android:dataExtractionRules="@xml/data_extraction_rules"
+         android:description="@string/xposed_description"
+         android:fullBackupContent="@xml/backup_rules"
+-        android:icon="@mipmap/ic_launcher"
+-        android:label="@string/app_name"
++        android:icon="@drawable/ic_nativelink"
++        android:label="NativeLink"
++        android:usesCleartextTraffic="false"
+         android:supportsRtl="true"
+         android:theme="@style/AppTheme"
+         tools:targetApi="31">
+ 
+         <activity
+-            android:name=".compose.MainActivity"
++            android:name=".nativelink.NativeLinkActivity"
+             android:exported="true"
+-            android:icon="@mipmap/ic_launcher"
+             android:launchMode="singleTask"
+-            android:windowSoftInputMode="adjustResize"
++            android:label="NativeLink"
+             android:theme="@style/AppTheme">
+             <intent-filter>
+                 <action android:name="android.intent.action.MAIN" />
+-
+                 <category android:name="android.intent.category.LAUNCHER" />
+             </intent-filter>
++        </activity>
+ 
++        <activity
++            android:name=".compose.MainActivity"
++            android:exported="false"
++            android:icon="@mipmap/ic_launcher"
++            android:launchMode="singleTask"
++            android:windowSoftInputMode="adjustResize"
++            android:theme="@style/AppTheme">
+             <meta-data
+                 android:name="android.app.shortcuts"
+                 android:resource="@xml/shortcuts" />
+diff --git a/app/src/main/java/io/nekohasekai/sfa/Application.kt b/app/src/main/java/io/nekohasekai/sfa/Application.kt
+index a02aac1c7afd419392d561f69dbe8beeebf15d98..e346e20cb286f05af2038fd76a348c546665f2d2 100644
+--- a/app/src/main/java/io/nekohasekai/sfa/Application.kt
++++ b/app/src/main/java/io/nekohasekai/sfa/Application.kt
+@@ -91,7 +91,7 @@ class Application : Application() {
+ 
+     private fun installWorkingDir(): File? {
+         workingDir?.let { return it }
+-        val dir = getExternalFilesDir(null) ?: return null
++        val dir = File(noBackupFilesDir, "nativelink/core")
+         dir.mkdirs()
+         CrashReportManager.install(dir, filesDir)
+         OOMReportManager.install(dir)
+@@ -108,7 +108,7 @@ class Application : Application() {
+     }
+ 
+     fun reloadSetupOptions() {
+-        val dir = getExternalFilesDir(null) ?: return
++        val dir = File(noBackupFilesDir, "nativelink/core")
+         Libbox.reloadSetupOptions(createSetupOptions(filesDir, dir, cacheDir))
+     }
+ 
+diff --git a/app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt b/app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt
+index 11174c063ec398d86372b2c6f6401443b0acc46f..dbe8a16862cc4e14e9b67ec6d6aab094e5c78e3a 100644
+--- a/app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt
++++ b/app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt
+@@ -18,7 +18,6 @@ import androidx.annotation.RequiresApi
+ import androidx.core.app.NotificationCompat
+ import androidx.core.content.ContextCompat
+ import androidx.lifecycle.MutableLiveData
+-import go.Seq
+ import io.nekohasekai.libbox.CommandServer
+ import io.nekohasekai.libbox.CommandServerHandler
+ import io.nekohasekai.libbox.Libbox
+@@ -28,23 +27,35 @@ import io.nekohasekai.libbox.PlatformInterface
+ import io.nekohasekai.libbox.SystemProxyStatus
+ import io.nekohasekai.sfa.Application
+ import io.nekohasekai.sfa.R
+-import io.nekohasekai.sfa.compose.MainActivity
+ import io.nekohasekai.sfa.constant.Action
+ import io.nekohasekai.sfa.constant.Alert
+ import io.nekohasekai.sfa.constant.Status
+ import io.nekohasekai.sfa.database.ProfileManager
+ import io.nekohasekai.sfa.database.Settings
+ import io.nekohasekai.sfa.ktx.hasPermission
+-import io.nekohasekai.sfa.vendor.Vendor
++import io.nekohasekai.sfa.nativelink.NativeLinkActivity
++import io.nekohasekai.sfa.nativelink.NativeLinkConfiguration
++import io.nekohasekai.sfa.nativelink.NativeLinkEvents
++import io.nekohasekai.sfa.nativelink.NativeLinkFailure
++import io.nekohasekai.sfa.nativelink.NativeLinkProfiles
++import io.nekohasekai.sfa.nativelink.NativeLinkSession
++import io.nekohasekai.sfa.nativelink.NativeLinkStore
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.DelicateCoroutinesApi
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.GlobalScope
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.NonCancellable
+ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.cancel
+ import kotlinx.coroutines.channels.Channel
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
+ import java.io.File
+ 
+@@ -64,6 +75,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+         }
+ 
+         fun stop() {
++            NativeLinkEvents.requestStop()
+             Application.application.sendBroadcast(
+                 Intent(Action.SERVICE_CLOSE).setPackage(
+                     Application.application.packageName,
+@@ -78,6 +90,10 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+     private val binder = ServiceBinder(status)
+     private val notification = ServiceNotification(status, service)
+     private lateinit var commandServer: CommandServer
++    private val nativeLinkCoreAccess = Mutex()
++    @Volatile private var nativeLinkStopRequested = false
++    private var nativeLinkStartJob: Job? = null
++    private var nativeLinkSession: NativeLinkSession? = null
+     private val idleModeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+     private val idleModeUpdates = Channel<Boolean>(Channel.UNLIMITED)
+ 
+@@ -149,24 +165,19 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+             DefaultNetworkMonitor.start()
+ 
+             try {
+-                commandServer.startOrReloadService(
+-                    content,
+-                    OverrideOptions().apply {
+-                        autoRedirect = Settings.autoRedirect
+-                        if (Vendor.isPerAppProxyAvailable() && Settings.perAppProxyEnabled) {
+-                            val appList = Settings.getEffectivePerAppProxyList()
+-                            if (Settings.getEffectivePerAppProxyMode() == Settings.PER_APP_PROXY_INCLUDE) {
+-                                includePackage =
+-                                    PlatformInterfaceWrapper.StringArray((appList + Application.application.packageName).iterator())
+-                            } else {
+-                                excludePackage =
+-                                    PlatformInterfaceWrapper.StringArray((appList - Application.application.packageName).iterator())
+-                            }
+-                        }
+-                    },
+-                )
++                nativeLinkCoreAccess.withLock {
++                    currentCoroutineContext().ensureActive()
++                    if (nativeLinkStopRequested || NativeLinkEvents.stopRequested || !NativeLinkStore.read().canRun) throw CancellationException()
++                    commandServer.startOrReloadService(
++                        content,
++                        OverrideOptions(),
++                    )
++                    closeUnusedNativeLinkTun(content)
++                }
++            } catch (cancelled: CancellationException) {
++                throw cancelled
+             } catch (e: Exception) {
+-                stopAndAlert(Alert.CreateService, e.message)
++                stopAndAlert(Alert.CreateService, "NativeLink core start failed")
+                 return
+             }
+ 
+@@ -183,26 +194,29 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+                 }
+             }
+ 
+-            status.postValue(Status.Started)
+             withContext(Dispatchers.Main) {
++                if (nativeLinkStopRequested || NativeLinkEvents.stopRequested || !NativeLinkStore.read().canRun) throw CancellationException()
++                status.value = Status.Started
+                 notification.show(lastProfileName, R.string.status_started)
+             }
+             notification.start()
++            currentCoroutineContext().ensureActive()
++            if (nativeLinkStopRequested || NativeLinkEvents.stopRequested || !NativeLinkStore.read().canRun) throw CancellationException()
++            nativeLinkSession = NativeLinkSession(
++                applyConfiguration = ::applyNativeLinkConfiguration,
++                stopRevoked = { withContext(Dispatchers.Main) { stopService(manual = false) } },
++            ).also { it.start() }
++        } catch (cancelled: CancellationException) {
++            throw cancelled
+         } catch (e: Exception) {
+-            stopAndAlert(Alert.StartService, e.message)
++            stopAndAlert(Alert.StartService, "NativeLink service start failed")
+             return
+         }
+     }
+ 
++    @OptIn(DelicateCoroutinesApi::class)
+     override fun serviceStop() {
+-        notification.close()
+-        status.postValue(Status.Starting)
+-        val pfd = fileDescriptor
+-        if (pfd != null) {
+-            pfd.close()
+-            fileDescriptor = null
+-        }
+-        closeService()
++        GlobalScope.launch(Dispatchers.Main) { stopService() }
+     }
+ 
+     override fun serviceReload() {
+@@ -212,58 +226,51 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+     }
+ 
+     suspend fun serviceReload0() {
+-        val selectedProfileId = Settings.selectedProfile
+-        if (selectedProfileId == -1L) {
+-            stopAndAlert(Alert.EmptyConfiguration)
+-            return
+-        }
+-
+-        val profile = ProfileManager.get(selectedProfileId)
+-        if (profile == null) {
+-            stopAndAlert(Alert.EmptyConfiguration)
+-            return
+-        }
++        // Managed profiles are refreshed by the owning coroutine; do not synchronously
++        // re-enter commandServer from a gRPC reload callback.
++        nativeLinkSession?.requestRefresh()
++    }
+ 
+-        val content = File(profile.typed.path).readText()
+-        if (content.isBlank()) {
+-            stopAndAlert(Alert.EmptyConfiguration)
+-            return
+-        }
+-        lastProfileName = profile.name
+-        try {
+-            commandServer.startOrReloadService(
+-                content,
+-                OverrideOptions().apply {
+-                    autoRedirect = Settings.autoRedirect
+-                    if (Vendor.isPerAppProxyAvailable() && Settings.perAppProxyEnabled) {
+-                        val appList = Settings.getEffectivePerAppProxyList()
+-                        if (Settings.getEffectivePerAppProxyMode() == Settings.PER_APP_PROXY_INCLUDE) {
+-                            includePackage = PlatformInterfaceWrapper.StringArray((appList + Application.application.packageName).iterator())
+-                        } else {
+-                            excludePackage = PlatformInterfaceWrapper.StringArray((appList - Application.application.packageName).iterator())
+-                        }
++    private suspend fun applyNativeLinkConfiguration(configuration: NativeLinkConfiguration) {
++        nativeLinkCoreAccess.withLock {
++            currentCoroutineContext().ensureActive()
++            val before = NativeLinkStore.read()
++            if (nativeLinkStopRequested || NativeLinkEvents.stopRequested || !before.canRun) throw CancellationException()
++            val previousContent = NativeLinkProfiles.path(before.revision).readText()
++            try {
++                commandServer.startOrReloadService(configuration.content, OverrideOptions())
++                closeUnusedNativeLinkTun(configuration.content)
++                if (commandServer.needWIFIState()) throw NativeLinkFailure("config_invalid")
++                currentCoroutineContext().ensureActive()
++                if (nativeLinkStopRequested || NativeLinkEvents.stopRequested || !NativeLinkStore.read().canRun) throw CancellationException()
++                // Core success precedes the durable applied revision. ACK is sent later by
++                // NativeLinkSession, outside this lock and only while still running.
++                withContext(NonCancellable) { NativeLinkProfiles.commit(configuration, applied = true) }
++            } catch (cancelled: CancellationException) {
++                throw cancelled
++            } catch (_: Exception) {
++                if (!nativeLinkStopRequested) {
++                    try {
++                        commandServer.startOrReloadService(previousContent, OverrideOptions())
++                        closeUnusedNativeLinkTun(previousContent)
++                    } catch (_: Exception) {
++                        withContext(Dispatchers.Main) { stopService() }
+                     }
+-                },
+-            )
+-        } catch (e: Exception) {
+-            stopAndAlert(Alert.CreateService, e.message)
+-            return
+-        }
+-
+-        if (commandServer.needWIFIState()) {
+-            val wifiPermission =
+-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+-                    android.Manifest.permission.ACCESS_FINE_LOCATION
+-                } else {
+-                    android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
+                 }
+-            if (!service.hasPermission(wifiPermission)) {
+-                stopAndAlert(Alert.RequestLocationPermission)
+-                return
++                throw NativeLinkFailure("config_apply_failed")
+             }
+         }
+     }
+ 
++    private fun closeUnusedNativeLinkTun(content: String) {
++        if (!Libbox.hasTunInbound(content)) {
++            // libbox duplicates OpenTun's FD; closing the Go instance only closes that
++            // duplicate. The original PFD must also close to withdraw Android VPN routes.
++            fileDescriptor?.close()
++            fileDescriptor = null
++        }
++    }
++
+     override fun getSystemProxyStatus(): SystemProxyStatus? {
+         val status = SystemProxyStatus()
+         if (service is VPNService) {
+@@ -285,8 +292,20 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+     }
+ 
+     @OptIn(DelicateCoroutinesApi::class)
+-    private fun stopService() {
+-        if (status.value != Status.Started) return
++    private fun stopService(manual: Boolean = true) {
++        nativeLinkStopRequested = true
++        nativeLinkSession?.close()
++        nativeLinkSession = null
++        nativeLinkStartJob?.cancel()
++        if (manual) {
++            NativeLinkEvents.requestStop()
++            runCatching { NativeLinkStore.stopManually() }
++        }
++        if (status.value == Status.Stopping) return
++        if (status.value == Status.Stopped) {
++            service.stopSelf()
++            return
++        }
+         status.value = Status.Stopping
+         if (receiverRegistered) {
+             service.unregisterReceiver(receiver)
+@@ -294,24 +313,32 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+         }
+         notification.close()
+         GlobalScope.launch(Dispatchers.IO) {
+-            val pfd = fileDescriptor
+-            if (pfd != null) {
+-                pfd.close()
+-                fileDescriptor = null
+-            }
+-            DefaultNetworkMonitor.stop()
+-            closeService()
+-            commandServer.apply {
+-                close()
+-//                Seq.destroyRef(refnum)
++            nativeLinkCoreAccess.withLock {
++                val pfd = fileDescriptor
++                if (pfd != null) {
++                    pfd.close()
++                    fileDescriptor = null
++                }
++                DefaultNetworkMonitor.stop()
++                if (::commandServer.isInitialized) {
++                    closeService()
++                    commandServer.close()
++                }
+             }
+             Libbox.discardPowerReportDraft()
+             PowerReportManager.refresh()
+             Settings.startedByUser = false
+             Settings.dataStore.flush()
++            val blocked = NativeLinkStore.read().blockedReason
+             withContext(Dispatchers.Main) {
+                 status.value = Status.Stopped
+                 service.stopSelf()
++                NativeLinkEvents.serviceStopped()
++                if (blocked.isEmpty()) {
++                    NativeLinkEvents.post("stopped", "已停止；需要手动连接后才会恢复。")
++                } else {
++                    NativeLinkEvents.post("blocked", "设备授权已失效，服务已停止。请使用新邀请重新激活。")
++                }
+             }
+         }
+     }
+@@ -325,17 +352,25 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+     }
+ 
+     private suspend fun stopAndAlert(type: Alert, message: String? = null) {
++        nativeLinkStopRequested = true
++        nativeLinkSession?.close()
++        nativeLinkSession = null
++        NativeLinkEvents.requestStop()
++        runCatching { NativeLinkStore.stopManually() }
++        NativeLinkEvents.post("stopped", "服务未启动或已停止，请检查授权、网络和路由器后重试。")
+         Settings.startedByUser = false
+         Settings.dataStore.flush()
+-        val pfd = fileDescriptor
+-        if (pfd != null) {
+-            pfd.close()
+-            fileDescriptor = null
+-        }
+-        DefaultNetworkMonitor.stop()
+-        if (::commandServer.isInitialized) {
+-            closeService()
+-            commandServer.close()
++        nativeLinkCoreAccess.withLock {
++            val pfd = fileDescriptor
++            if (pfd != null) {
++                pfd.close()
++                fileDescriptor = null
++            }
++            DefaultNetworkMonitor.stop()
++            if (::commandServer.isInitialized) {
++                closeService()
++                commandServer.close()
++            }
+         }
+         withContext(Dispatchers.Main) {
+             if (receiverRegistered) {
+@@ -347,6 +382,8 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+                 callback.onServiceAlert(type.ordinal, message)
+             }
+             status.value = Status.Stopped
++            NativeLinkEvents.serviceStopped()
++            NativeLinkEvents.post("stopped", "服务未启动或已停止，请检查授权、网络和路由器后重试。")
+             service.stopSelf()
+         }
+     }
+@@ -355,7 +392,20 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+     @Suppress("SameReturnValue")
+     internal fun onStartCommand(): Int {
+         if (status.value != Status.Stopped) return Service.START_NOT_STICKY
++        if (NativeLinkEvents.stopRequested || !runCatching { NativeLinkStore.read().canRun }.getOrDefault(false)) {
++            service.stopSelf()
++            return Service.START_NOT_STICKY
++        }
++        if (service !is VPNService || android.net.VpnService.prepare(service) != null) {
++            NativeLinkStore.stopManually()
++            NativeLinkEvents.post("stopped", "请打开 NativeLink 并确认系统 VPN 授权后连接。")
++            service.stopSelf()
++            return Service.START_NOT_STICKY
++        }
++        nativeLinkStopRequested = false
++        NativeLinkEvents.serviceStarted()
+         status.value = Status.Starting
++        NativeLinkEvents.post("starting", "正在启动连接…")
+         notification.show(lastProfileName, R.string.status_starting)
+ 
+         if (!receiverRegistered) {
+@@ -373,13 +423,20 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+             receiverRegistered = true
+         }
+ 
+-        GlobalScope.launch(Dispatchers.IO) {
++        nativeLinkStartJob = GlobalScope.launch(Dispatchers.IO) {
+             Settings.startedByUser = true
+             try {
++                NativeLinkProfiles.selectManagedProfile()
+                 Application.application.setupLibbox()
+-                startCommandServer()
++                nativeLinkCoreAccess.withLock {
++                    currentCoroutineContext().ensureActive()
++                    if (nativeLinkStopRequested || NativeLinkEvents.stopRequested || !NativeLinkStore.read().canRun) throw CancellationException()
++                    startCommandServer()
++                }
++            } catch (cancelled: CancellationException) {
++                throw cancelled
+             } catch (e: Exception) {
+-                stopAndAlert(Alert.StartCommandServer, e.message)
++                stopAndAlert(Alert.StartCommandServer, "NativeLink initialization failed")
+                 return@launch
+             }
+             startService()
+@@ -390,6 +447,11 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+     internal fun onBind(): IBinder = binder
+ 
+     internal fun onDestroy() {
++        NativeLinkEvents.serviceStopped()
++        nativeLinkStopRequested = true
++        nativeLinkSession?.close()
++        nativeLinkSession = null
++        nativeLinkStartJob?.cancel()
+         idleModeUpdates.cancel()
+         idleModeScope.cancel()
+         binder.close()
+@@ -417,7 +479,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
+                     0,
+                     Intent(
+                         service,
+-                        MainActivity::class.java,
++                        NativeLinkActivity::class.java,
+                     ).apply {
+                         setAction(Action.OPEN_URL).setData(Uri.parse(notification.openURL))
+                         setFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+diff --git a/app/src/main/java/io/nekohasekai/sfa/bg/ServiceNotification.kt b/app/src/main/java/io/nekohasekai/sfa/bg/ServiceNotification.kt
+index c111d639f925ae9d76e1ec1cffcbde1de58a7a6c..54313275352a00bd4b03ddb5ebd8148684b2392b 100644
+--- a/app/src/main/java/io/nekohasekai/sfa/bg/ServiceNotification.kt
++++ b/app/src/main/java/io/nekohasekai/sfa/bg/ServiceNotification.kt
+@@ -17,7 +17,7 @@ import io.nekohasekai.libbox.Libbox
+ import io.nekohasekai.libbox.StatusMessage
+ import io.nekohasekai.sfa.Application
+ import io.nekohasekai.sfa.R
+-import io.nekohasekai.sfa.compose.MainActivity
++import io.nekohasekai.sfa.nativelink.NativeLinkActivity
+ import io.nekohasekai.sfa.constant.Action
+ import io.nekohasekai.sfa.constant.Status
+ import io.nekohasekai.sfa.database.Settings
+@@ -51,8 +51,8 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
+ 
+     private val notificationBuilder by lazy {
+         NotificationCompat.Builder(service, notificationChannel).setShowWhen(false).setOngoing(true)
+-            .setContentTitle("sing-box").setOnlyAlertOnce(true)
+-            .setSmallIcon(R.drawable.ic_menu)
++            .setContentTitle("NativeLink").setOnlyAlertOnce(true)
++            .setSmallIcon(R.drawable.ic_nativelink)
+             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+             .setContentIntent(
+                 PendingIntent.getActivity(
+@@ -60,7 +60,7 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
+                     0,
+                     Intent(
+                         service,
+-                        MainActivity::class.java,
++                        NativeLinkActivity::class.java,
+                     ).setFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+                     flags,
+                 ),
+@@ -94,7 +94,7 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
+         service.startForeground(
+             notificationId,
+             notificationBuilder
+-                .setContentTitle(lastProfileName.takeIf { it.isNotBlank() } ?: "sing-box")
++                .setContentTitle(lastProfileName.takeIf { it.isNotBlank() } ?: "NativeLink")
+                 .setContentText(service.getString(contentTextId)).build(),
+         )
+     }
+diff --git a/app/src/main/java/io/nekohasekai/sfa/bg/VPNService.kt b/app/src/main/java/io/nekohasekai/sfa/bg/VPNService.kt
+index fad2b8f729cea6a8b3d573a306e2e3fa1bc5a3a4..ccfcaf801ae501c8cd45a61a0a7758785e128a63 100644
+--- a/app/src/main/java/io/nekohasekai/sfa/bg/VPNService.kt
++++ b/app/src/main/java/io/nekohasekai/sfa/bg/VPNService.kt
+@@ -60,7 +60,7 @@ class VPNService :
+ 
+         val builder =
+             Builder()
+-                .setSession("sing-box")
++                .setSession("NativeLink")
+                 .setMtu(options.mtu)
+ 
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+@@ -183,7 +183,11 @@ class VPNService :
+ 
+         val pfd =
+             builder.establish() ?: error("android: the application is not prepared or is revoked")
++        val previous = service.fileDescriptor
+         service.fileDescriptor = pfd
++        // libbox owns a dup(fd), while this service owns the ParcelFileDescriptor.
++        // Preserve the previous handle until establish succeeds, then release it.
++        previous?.close()
+         return pfd.fd
+     }
+ 
+diff --git a/app/src/main/java/io/nekohasekai/sfa/database/Settings.kt b/app/src/main/java/io/nekohasekai/sfa/database/Settings.kt
+index ea01530bd1ecdadd80747b4bfb93fb91b969bb41..a7fcbbfa90534302a76fae5d01d8577370806036 100644
+--- a/app/src/main/java/io/nekohasekai/sfa/database/Settings.kt
++++ b/app/src/main/java/io/nekohasekai/sfa/database/Settings.kt
+@@ -18,6 +18,7 @@ import io.nekohasekai.sfa.ktx.long
+ import io.nekohasekai.sfa.ktx.map
+ import io.nekohasekai.sfa.ktx.string
+ import io.nekohasekai.sfa.ktx.stringSet
++import io.nekohasekai.sfa.nativelink.NativeLinkStore
+ import kotlinx.coroutines.DelicateCoroutinesApi
+ import kotlinx.coroutines.GlobalScope
+ import kotlinx.coroutines.launch
+@@ -158,6 +159,9 @@ object Settings {
+     }
+ 
+     private suspend fun needVPNService(): Boolean {
++        // Keep VPN ownership even when the current lend configuration has no TUN inbound.
++        // The router may later switch this same running service to access/both.
++        if (NativeLinkStore.read().registered) return true
+         val selectedProfileId = selectedProfile
+         if (selectedProfileId == -1L) return false
+         val profile = ProfileManager.get(selectedProfileId) ?: return false
+diff --git a/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkActivity.kt b/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkActivity.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0b681520fabd6bf7b4ecc6376f56d931dd7ab28
+--- /dev/null
++++ b/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkActivity.kt
+@@ -0,0 +1,345 @@
++package io.nekohasekai.sfa.nativelink
++
++import android.Manifest
++import android.app.Activity
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.net.VpnService
++import android.os.Build
++import android.os.Bundle
++import android.provider.Settings as AndroidSettings
++import android.text.InputType
++import android.view.View
++import android.view.WindowManager
++import android.widget.Button
++import android.widget.EditText
++import android.widget.LinearLayout
++import android.widget.ScrollView
++import android.widget.TextView
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.appcompat.app.AppCompatActivity
++import androidx.core.content.ContextCompat
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.lifecycleScope
++import androidx.lifecycle.repeatOnLifecycle
++import io.nekohasekai.sfa.Application
++import io.nekohasekai.sfa.bg.BoxService
++import io.nekohasekai.sfa.bg.VPNService
++import io.nekohasekai.sfa.database.Settings
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.flow.collect
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import java.io.ByteArrayOutputStream
++import java.io.FileNotFoundException
++
++/** The only launcher entry: no administrator password, public subscription or hidden activation. */
++class NativeLinkActivity : AppCompatActivity() {
++    private lateinit var routerText: TextView
++    private lateinit var modeText: TextView
++    private lateinit var statusText: TextView
++    private lateinit var activation: EditText
++    private lateinit var deviceName: EditText
++    private lateinit var activateButton: Button
++    private lateinit var connectButton: Button
++    private lateinit var stopButton: Button
++    private var operation: Job? = null
++    private var busy = false
++    private var loaded = false
++
++    private val vpnPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
++        if (result.resultCode == Activity.RESULT_OK) {
++            startAuthorizedService()
++        } else {
++            stopFromUser("未授权 VPN，已停止。点击连接可再次授权。")
++        }
++    }
++
++    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
++        // Notification denial does not remove the OS VPN dialog or silently grant consent.
++        prepareVPN()
++    }
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
++        buildView()
++        lifecycleScope.launch {
++            repeatOnLifecycle(Lifecycle.State.STARTED) {
++                NativeLinkEvents.notices.collect { refreshView() }
++            }
++        }
++        operation = lifecycleScope.launch {
++            try {
++                withContext(Dispatchers.IO) {
++                    Settings.dataStore.initialize()
++                    Application.application.setupLibbox()
++                    val current = NativeLinkStore.read()
++                    if (current.apiUrl.isEmpty()) {
++                        readEmbeddedBootstrap()?.let {
++                            NativeLinkStore.prepareBootstrap(it, defaultDeviceName())
++                        }
++                    }
++                }
++                loaded = true
++                refreshView()
++                if (savedInstanceState == null) {
++                    val state = withContext(Dispatchers.IO) { NativeLinkStore.read() }
++                    if (state.blockedReason.isEmpty() && !state.manualStop && !NativeLinkEvents.stopRequested) {
++                        if (!state.registered && state.invitation.isNotEmpty()) {
++                            enroll(false)
++                        } else if (state.canRun && NativeLinkEvents.notices.value.phase == "stopped") {
++                            connect()
++                        }
++                    }
++                }
++            } catch (cancelled: CancellationException) {
++                throw cancelled
++            } catch (_: Exception) {
++                statusText.text = "初始化未完成。设备身份无法读取时，请保留应用数据并检查系统解锁状态后重试。"
++            }
++        }
++    }
++
++    private fun buildView() {
++        val density = resources.displayMetrics.density
++        val padding = (24 * density).toInt()
++        val column = LinearLayout(this).apply {
++            orientation = LinearLayout.VERTICAL
++            setPadding(padding, padding * 2, padding, padding)
++        }
++        fun label(text: String, size: Float = 16f): TextView = TextView(this).apply {
++            this.text = text
++            textSize = size
++            setPadding(0, (10 * density).toInt(), 0, (10 * density).toInt())
++            column.addView(this)
++        }
++        label("NativeLink", 30f)
++        label("连接你的路由器", 20f)
++        routerText = label("未部署：需要路由器生成的激活信息。")
++        modeText = label("初始模式由路由器指定；默认允许路由器借用本机出口。")
++        label("连接后，路由器可切换为手机使用路由器出口、借用手机出口或双向模式。首次连接需要系统 VPN 授权。")
++        statusText = label("正在初始化…")
++        deviceName = EditText(this).apply {
++            hint = "设备名称"
++            setSingleLine(true)
++            setText(defaultDeviceName())
++            column.addView(this)
++        }
++        activation = EditText(this).apply {
++            hint = "粘贴 router-bootstrap.json 的完整内容"
++            minLines = 4
++            maxLines = 8
++            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
++            isSaveEnabled = false
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
++            column.addView(this)
++        }
++        activateButton = Button(this).apply {
++            text = "激活并连接"
++            isEnabled = false
++            setOnClickListener { enroll(true) }
++            column.addView(this)
++        }
++        connectButton = Button(this).apply {
++            text = "连接"
++            isEnabled = false
++            setOnClickListener { connect() }
++            column.addView(this)
++        }
++        stopButton = Button(this).apply {
++            text = "停止"
++            isEnabled = false
++            setOnClickListener { stopFromUser("已停止；路由器的模式更改将在下次连接时获取。") }
++            column.addView(this)
++        }
++        Button(this).apply {
++            text = "系统 VPN 设置"
++            setOnClickListener {
++                runCatching { startActivity(Intent(AndroidSettings.ACTION_VPN_SETTINGS)) }
++            }
++            column.addView(this)
++        }
++        label("每 30 秒同步一次路由器配置。停止后不会自行重连。可在系统 VPN 设置中选择始终开启；省电限制或无网络时，模式变更可能延后。", 13f)
++        label("基于 sing-box 1.14.7；定制客户端 NativeLink。", 12f)
++        setContentView(ScrollView(this).apply { addView(column) })
++    }
++
++    private fun defaultDeviceName(): String = "${Build.MANUFACTURER} ${Build.MODEL}".take(64)
++
++    private fun readEmbeddedBootstrap(): NativeLinkBootstrap? {
++        if (assets.list("")?.contains("router-bootstrap.json") != true) return null
++        val input = try {
++            assets.open("router-bootstrap.json")
++        } catch (_: FileNotFoundException) {
++            return null
++        }
++        return input.use {
++            val output = ByteArrayOutputStream()
++            val buffer = ByteArray(1024)
++            while (true) {
++                val count = it.read(buffer)
++                if (count < 0) break
++                if (output.size() + count > NativeLinkBootstrap.MAX_BYTES) throw NativeLinkFailure("bootstrap_invalid")
++                output.write(buffer, 0, count)
++            }
++            NativeLinkBootstrap.parse(output.toString("UTF-8"))
++        }
++    }
++
++    private suspend fun refreshView() {
++        val state = withContext(Dispatchers.IO) { runCatching { NativeLinkStore.read() }.getOrNull() } ?: return
++        val notice = NativeLinkEvents.notices.value
++        routerText.text = if (state.apiUrl.isEmpty()) {
++            "未部署：请先部署路由器服务，再粘贴它生成的激活 JSON。"
++        } else {
++            "${state.routerName.ifBlank { "我的路由器" }}\n${state.apiUrl}"
++        }
++        modeText.text = if (state.revision.isEmpty()) {
++            "等待路由器生成配置；默认模式为借用手机出口。"
++        } else {
++            val prefix = if (notice.phase == "running" && state.appliedRevision == state.revision) "当前模式" else "配置模式（待连接）"
++            "$prefix：${NativeLinkEvents.modeName(state.mode)}"
++        }
++        statusText.text = when (state.blockedReason) {
++            "revoked" -> "设备已被路由器撤销，请使用新邀请重新激活。"
++            "unauthorized" -> "设备认证失效，请使用新邀请重新激活。"
++            else -> notice.message
++        }
++        val needsActivation = !state.registered || state.blockedReason.isNotEmpty()
++        activation.visibility = if (needsActivation) View.VISIBLE else View.GONE
++        deviceName.visibility = if (needsActivation) View.VISIBLE else View.GONE
++        activateButton.visibility = if (needsActivation) View.VISIBLE else View.GONE
++        activateButton.isEnabled = loaded && !busy && !NativeLinkEvents.serviceActive && notice.phase !in setOf("running", "starting")
++        connectButton.isEnabled = loaded && !busy && !needsActivation && !NativeLinkEvents.serviceActive && notice.phase !in setOf("running", "starting")
++        stopButton.isEnabled = busy || NativeLinkEvents.serviceActive || notice.phase in setOf("starting", "running")
++    }
++
++    private fun enroll(fromInput: Boolean) {
++        if (busy || NativeLinkEvents.serviceActive) return
++        if (fromInput) NativeLinkEvents.allowStart()
++        busy = true
++        val raw = if (fromInput) activation.text.toString().trim() else ""
++        val name = deviceName.text.toString().trim()
++        operation = lifecycleScope.launch {
++            var shouldConnect = false
++            NativeLinkEvents.post("enrolling", "正在申请接口和配置…")
++            refreshView()
++            try {
++                withContext(Dispatchers.IO) {
++                    if (name.isEmpty() || name.length > 64 || name.any { it.isISOControl() }) throw NativeLinkFailure("bootstrap_invalid")
++                    if (raw.isNotEmpty()) {
++                        NativeLinkStore.prepareBootstrap(NativeLinkBootstrap.parse(raw), name)
++                    } else {
++                        val current = NativeLinkStore.read()
++                        if (current.invitation.isEmpty() || current.registered || current.blockedReason.isNotEmpty()) {
++                            throw NativeLinkFailure("bootstrap_invalid")
++                        }
++                        NativeLinkStore.update { it.copy(manualStop = false, deviceName = name) }
++                    }
++                    NativeLinkProfiles.enrollPending()
++                }
++                activation.text.clear()
++                val current = withContext(Dispatchers.IO) { NativeLinkStore.read() }
++                shouldConnect = current.canRun && !NativeLinkEvents.stopRequested
++            } catch (cancelled: CancellationException) {
++                throw cancelled
++            } catch (error: Exception) {
++                NativeLinkEvents.post("stopped", NativeLinkApi.message(error))
++            } finally {
++                busy = false
++                refreshView()
++            }
++            if (shouldConnect) connect()
++        }
++    }
++
++    private fun connect() {
++        if (busy || NativeLinkEvents.serviceActive) return
++        busy = true
++        operation = lifecycleScope.launch {
++            try {
++                withContext(Dispatchers.IO) {
++                    val state = NativeLinkStore.read()
++                    if (!state.registered || state.blockedReason.isNotEmpty()) throw NativeLinkFailure("config_invalid")
++                    NativeLinkStore.update { it.copy(manualStop = false) }
++                    NativeLinkProfiles.selectManagedProfile()
++                }
++                NativeLinkEvents.allowStart()
++                NativeLinkEvents.post("starting", "准备连接，等待系统授权…")
++                refreshView()
++                val state = withContext(Dispatchers.IO) { NativeLinkStore.read() }
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !state.notificationPrompted &&
++                    ContextCompat.checkSelfPermission(this@NativeLinkActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
++                ) {
++                    withContext(Dispatchers.IO) { NativeLinkStore.update { it.copy(notificationPrompted = true) } }
++                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
++                } else {
++                    prepareVPN()
++                }
++            } catch (cancelled: CancellationException) {
++                throw cancelled
++            } catch (error: Exception) {
++                NativeLinkEvents.post("stopped", NativeLinkApi.message(error))
++            } finally {
++                busy = false
++                refreshView()
++            }
++        }
++    }
++
++    private fun prepareVPN() {
++        try {
++            if (!NativeLinkStore.read().canRun || NativeLinkEvents.stopRequested) return
++            // Always request VPN ownership, including lend mode, so a later remote change
++            // to access/both can establish TUN without a new foreground permission prompt.
++            val permission = VpnService.prepare(this)
++            if (permission != null) vpnPermission.launch(permission) else startAuthorizedService()
++        } catch (_: Exception) {
++            stopFromUser("无法申请 VPN 权限，请检查系统 VPN 设置。")
++        }
++    }
++
++    private fun startAuthorizedService() {
++        lifecycleScope.launch {
++            try {
++                val allowed = withContext(Dispatchers.IO) {
++                    val state = NativeLinkStore.read()
++                    if (!state.canRun || NativeLinkEvents.stopRequested) return@withContext false
++                    Settings.startedByUser = true
++                    Settings.dataStore.flush()
++                    true
++                }
++                if (allowed && !NativeLinkEvents.stopRequested) {
++                    ContextCompat.startForegroundService(this@NativeLinkActivity, Intent(this@NativeLinkActivity, VPNService::class.java))
++                }
++            } catch (_: Exception) {
++                stopFromUser("启动失败，请检查系统权限后重新连接。")
++            }
++        }
++    }
++
++    private fun stopFromUser(message: String) {
++        NativeLinkEvents.requestStop()
++        operation?.cancel()
++        busy = true
++        BoxService.stop()
++        operation = lifecycleScope.launch {
++            try {
++                withContext(Dispatchers.IO) {
++                    NativeLinkStore.stopManually()
++                    Settings.startedByUser = false
++                    Settings.dataStore.flush()
++                }
++                NativeLinkEvents.post("stopped", message)
++            } catch (_: Exception) {
++                NativeLinkEvents.post("stopped", "已请求停止，但停止状态保存失败；请检查设备存储空间。")
++            } finally {
++                busy = false
++                refreshView()
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkApi.kt b/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkApi.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe2a649b4b1360ec07eaed343a1c169455f0e557
+--- /dev/null
++++ b/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkApi.kt
+@@ -0,0 +1,231 @@
++package io.nekohasekai.sfa.nativelink
++
++import android.net.NetworkCapabilities
++import android.os.SystemClock
++import io.nekohasekai.sfa.Application
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.withContext
++import org.json.JSONObject
++import java.io.ByteArrayOutputStream
++import java.io.IOException
++import java.net.URI
++import java.net.URL
++import java.security.KeyStore
++import java.security.cert.CertificateFactory
++import java.security.cert.X509Certificate
++import javax.net.ssl.SSLContext
++import javax.net.ssl.SSLSocketFactory
++import javax.net.ssl.TrustManagerFactory
++import javax.net.ssl.HttpsURLConnection
++import javax.net.ssl.SSLException
++
++class NativeLinkFailure(val code: String, val httpStatus: Int = 0) : IOException(code)
++
++class NativeLinkBootstrap(val apiUrl: String, val invitation: String, val displayName: String, val caPem: String = "") {
++    override fun toString(): String = "NativeLinkBootstrap(redacted)"
++
++    companion object {
++        const val MAX_BYTES = 16384
++
++        fun parse(raw: String): NativeLinkBootstrap {
++            if (raw.toByteArray(Charsets.UTF_8).size > MAX_BYTES) throw NativeLinkFailure("bootstrap_invalid")
++            try {
++                val value = JSONObject(raw)
++                require(value.getInt("schema_version") == 1)
++                val uri = URI(value.getString("api_url"))
++                require(uri.scheme == "https" && !uri.host.isNullOrEmpty())
++                require(uri.userInfo == null && uri.rawQuery == null && uri.rawFragment == null)
++                require(uri.rawPath.isNullOrEmpty() || uri.rawPath == "/")
++                require(uri.port == -1 || uri.port in 1..65535)
++                val invite = value.getString("invite")
++                require(Regex("[A-Za-z0-9_-]{43,128}").matches(invite))
++                val name = value.optString("display_name", "我的路由器").take(80)
++                require(name.none { it.isISOControl() })
++                val ca = if (value.has("ca_pem")) value.getString("ca_pem") else ""
++                NativeLinkTLS.certificate(ca)
++                return NativeLinkBootstrap(uri.toASCIIString().trimEnd('/'), invite, name, ca)
++            } catch (_: Exception) {
++                throw NativeLinkFailure("bootstrap_invalid")
++            }
++        }
++    }
++}
++
++class NativeLinkConfiguration(
++    val revision: String,
++    val mode: String,
++    val displayName: String,
++    val content: String,
++) {
++    override fun toString(): String = "NativeLinkConfiguration(redacted)"
++
++    companion object {
++        fun parse(value: JSONObject, expectedDeviceId: String): NativeLinkConfiguration {
++            try {
++                require(value.getInt("schema_version") == 1)
++                require(value.getString("device_id") == expectedDeviceId)
++                val revision = value.getString("revision")
++                require(Regex("[a-f0-9]{64}").matches(revision))
++                val mode = value.getString("mode")
++                require(mode in setOf("lend", "access", "both"))
++                val name = value.optString("display_name", "NativeLink").take(80)
++                require(name.none { it.isISOControl() })
++                return NativeLinkConfiguration(revision, mode, name, value.getJSONObject("config").toString())
++            } catch (_: Exception) {
++                throw NativeLinkFailure("config_invalid")
++            }
++        }
++    }
++}
++
++/** An optional router CA applies only to this connection. Hostname checks remain enabled. */
++object NativeLinkTLS {
++    fun certificate(pem: String): X509Certificate? {
++        if (pem.isEmpty()) return null
++        require(pem.toByteArray(Charsets.UTF_8).size <= 8192)
++        require(Regex("""\A\s*-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*\z""").matches(pem))
++        val certificate = CertificateFactory.getInstance("X.509")
++            .generateCertificate(pem.byteInputStream(Charsets.US_ASCII)) as? X509Certificate
++            ?: throw NativeLinkFailure("bootstrap_invalid")
++        require(certificate.basicConstraints >= 0)
++        certificate.checkValidity()
++        return certificate
++    }
++
++    fun socketFactory(pem: String): SSLSocketFactory? {
++        val anchor = certificate(pem) ?: return null
++        val keys = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
++            load(null)
++            setCertificateEntry("nativelink-router", anchor)
++        }
++        val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(keys) }
++        return SSLContext.getInstance("TLS").apply { init(null, trust.trustManagers, null) }.socketFactory
++    }
++}
++
++/** HTTPS, one-router CA anchoring, normal hostname verification and no redirects. */
++object NativeLinkApi {
++    private const val MAX_RESPONSE_BYTES = 1024 * 1024
++
++    suspend fun enroll(state: NativeLinkState): NativeLinkConfiguration {
++        val body = JSONObject().apply {
++            put("invite", state.invitation)
++            put("device_id", state.deviceId)
++            put("device_secret", state.deviceSecret)
++            put("name", state.deviceName)
++            put("platform", "android")
++        }
++        return NativeLinkConfiguration.parse(request(state, "/v1/enroll", body, false), state.deviceId)
++    }
++
++    suspend fun configuration(state: NativeLinkState): NativeLinkConfiguration =
++        NativeLinkConfiguration.parse(request(state, "/v1/config", null, true), state.deviceId)
++
++    suspend fun acknowledge(state: NativeLinkState, revision: String) {
++        val response = request(state, "/v1/ack", JSONObject().put("revision", revision), true)
++        if (!response.optBoolean("acknowledged")) throw NativeLinkFailure("response_invalid")
++    }
++
++    private suspend fun request(
++        state: NativeLinkState,
++        path: String,
++        body: JSONObject?,
++        authenticated: Boolean,
++    ): JSONObject = withContext(Dispatchers.IO) {
++        currentCoroutineContext().ensureActive()
++        val uri = URI(state.apiUrl)
++        if (uri.scheme != "https" || uri.host.isNullOrEmpty() || uri.userInfo != null ||
++            uri.rawQuery != null || uri.rawFragment != null || !uri.rawPath.isNullOrEmpty()
++        ) {
++            throw NativeLinkFailure("bootstrap_invalid")
++        }
++        val url = URL(state.apiUrl + path)
++        // Explicitly bind management traffic to a physical network so a mode change cannot
++        // route its own control requests into the tunnel it is trying to repair.
++        val connectivity = Application.connectivity
++        val physicalNetworks = connectivity.allNetworks.filter { network ->
++            connectivity.getNetworkCapabilities(network)?.let {
++                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
++                    !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
++            } == true
++        }
++        val network = physicalNetworks.firstOrNull { it == connectivity.activeNetwork }
++            ?: physicalNetworks.firstOrNull {
++                connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
++            } ?: physicalNetworks.firstOrNull()
++            ?: throw NativeLinkFailure("network_unavailable")
++        val connection = network.openConnection(url) as? HttpsURLConnection
++            ?: throw NativeLinkFailure("https_required")
++        val deadline = SystemClock.elapsedRealtime() + 30000L
++        try {
++            NativeLinkTLS.socketFactory(state.caPem)?.let { connection.sslSocketFactory = it }
++            // Keep the platform verifier even when a private router CA is selected.
++            // IP origins therefore require a matching IP subjectAltName certificate.
++            connection.hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
++            connection.instanceFollowRedirects = false
++            connection.connectTimeout = 10000
++            connection.readTimeout = 10000
++            connection.useCaches = false
++            connection.requestMethod = if (body == null) "GET" else "POST"
++            connection.setRequestProperty("Accept", "application/json")
++            connection.setRequestProperty("Accept-Encoding", "identity")
++            connection.setRequestProperty("Cache-Control", "no-store")
++            if (authenticated) {
++                require(Regex("[a-f0-9-]{36}").matches(state.deviceId))
++                require(Regex("[A-Za-z0-9_-]{43}").matches(state.deviceSecret))
++                connection.setRequestProperty("Authorization", "Bearer ${state.deviceId}.${state.deviceSecret}")
++            }
++            if (body != null) {
++                val bytes = body.toString().toByteArray(Charsets.UTF_8)
++                connection.doOutput = true
++                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
++                connection.setFixedLengthStreamingMode(bytes.size)
++                connection.outputStream.use { it.write(bytes) }
++            }
++            currentCoroutineContext().ensureActive()
++            val status = connection.responseCode
++            if (status !in 200..299) throw NativeLinkFailure("http_$status", status)
++            if (connection.contentLengthLong > MAX_RESPONSE_BYTES) throw NativeLinkFailure("response_too_large")
++            val output = ByteArrayOutputStream()
++            connection.inputStream.use { input ->
++                val buffer = ByteArray(8192)
++                while (true) {
++                    currentCoroutineContext().ensureActive()
++                    if (SystemClock.elapsedRealtime() > deadline) throw NativeLinkFailure("request_timeout")
++                    val count = input.read(buffer)
++                    if (count < 0) break
++                    if (output.size() + count > MAX_RESPONSE_BYTES) throw NativeLinkFailure("response_too_large")
++                    output.write(buffer, 0, count)
++                }
++            }
++            currentCoroutineContext().ensureActive()
++            if (output.size() == 0) JSONObject() else try {
++                JSONObject(output.toString("UTF-8"))
++            } catch (_: Exception) {
++                throw NativeLinkFailure("response_invalid")
++            }
++        } catch (error: SSLException) {
++            throw NativeLinkFailure("tls_validation_failed")
++        } catch (error: IOException) {
++            if (error is NativeLinkFailure) throw error
++            throw NativeLinkFailure("network_unavailable")
++        } finally {
++            connection.disconnect()
++        }
++    }
++
++    fun message(error: Throwable): String = when ((error as? NativeLinkFailure)?.httpStatus) {
++        401 -> "设备认证失效，请使用新邀请重新激活。"
++        410 -> "设备已被路由器撤销，请使用新邀请重新激活。"
++        409 -> "路由器正在配置接口，稍后重试。"
++        503 -> "路由器暂时不可用，保留原配置并稍后重试。"
++        else -> when ((error as? NativeLinkFailure)?.code) {
++            "bootstrap_invalid" -> "激活信息无效：需要完整 JSON、HTTPS 地址和有效邀请。"
++            "tls_validation_failed" -> "路由器证书验证失败，请检查地址、证书和设备时间。"
++            "config_invalid", "response_invalid", "response_too_large" -> "路由器返回的配置无效，未应用新配置。"
++            else -> "连接或配置未成功，请检查网络及路由器后重试。"
++        }
++    }
++}
+diff --git a/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkProfiles.kt b/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkProfiles.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d8868b9cfd52c7d9ffd456d3613dc806d62de85
+--- /dev/null
++++ b/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkProfiles.kt
+@@ -0,0 +1,127 @@
++package io.nekohasekai.sfa.nativelink
++
++import android.util.AtomicFile
++import io.nekohasekai.libbox.Libbox
++import io.nekohasekai.sfa.Application
++import io.nekohasekai.sfa.constant.ServiceMode
++import io.nekohasekai.sfa.database.Profile
++import io.nekohasekai.sfa.database.ProfileManager
++import io.nekohasekai.sfa.database.Settings
++import io.nekohasekai.sfa.database.TypedProfile
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import java.io.File
++
++object NativeLinkProfiles {
++    suspend fun validate(configuration: NativeLinkConfiguration) = withContext(Dispatchers.IO) {
++        Application.application.setupLibbox()
++        try {
++            Libbox.checkConfig(configuration.content)
++        } catch (_: Exception) {
++            throw NativeLinkFailure("config_invalid")
++        }
++    }
++
++    fun path(revision: String): File {
++        require(Regex("[a-f0-9]{64}").matches(revision))
++        return File(NativeLinkStore.configDirectory, "$revision.json")
++    }
++
++    /** Stage an immutable file. The selected profile is changed only by commit(). */
++    suspend fun stage(configuration: NativeLinkConfiguration): File = withContext(Dispatchers.IO) {
++        validate(configuration)
++        val target = path(configuration.revision)
++        val file = AtomicFile(target)
++        val output = file.startWrite()
++        try {
++            output.write(configuration.content.toByteArray(Charsets.UTF_8))
++            file.finishWrite(output)
++        } catch (error: Exception) {
++            file.failWrite(output)
++            throw error
++        }
++        target
++    }
++
++    /** Call after registration while stopped, or only after a successful core reload. */
++    suspend fun commit(configuration: NativeLinkConfiguration, applied: Boolean) = withContext(Dispatchers.IO) {
++        val before = NativeLinkStore.read()
++        val target = path(configuration.revision)
++        require(target.isFile)
++        val existing = before.profileId.takeIf { it > 0 }?.let { ProfileManager.get(it) }
++            ?: ProfileManager.list().firstOrNull { it.typed.path == target.path }
++        val typed = TypedProfile().apply {
++            type = TypedProfile.Type.Local
++            path = target.path
++            remoteURL = ""
++            autoUpdate = false
++        }
++        val profile = Profile(
++            id = existing?.id ?: 0L,
++            userOrder = existing?.userOrder ?: ProfileManager.nextOrder(),
++            name = "NativeLink · ${before.routerName.ifBlank { "路由器" }}",
++            typed = typed,
++        )
++        if (existing == null) {
++            ProfileManager.create(profile, andSelect = true)
++        } else {
++            check(ProfileManager.update(profile) == 1)
++            Settings.selectedProfile = profile.id
++        }
++        Settings.serviceMode = ServiceMode.VPN
++        Settings.autoRedirect = false
++        Settings.perAppProxyEnabled = false
++        Settings.allowBypass = false
++        Settings.dataStore.flush()
++        try {
++            NativeLinkStore.update {
++                check(it.deviceId == before.deviceId)
++                it.copy(
++                    registered = true,
++                    invitation = "",
++                    profileId = profile.id,
++                    revision = configuration.revision,
++                    mode = configuration.mode,
++                    appliedRevision = if (applied) configuration.revision else "",
++                    acknowledgedRevision = "",
++                )
++            }
++        } catch (error: Exception) {
++            // Restore the previous local selection if the durable metadata write failed.
++            if (existing != null) {
++                ProfileManager.update(existing)
++                Settings.selectedProfile = existing.id
++            } else {
++                ProfileManager.delete(profile)
++                Settings.selectedProfile = before.profileId
++            }
++            Settings.dataStore.flush()
++            throw error
++        }
++        // Keep the preceding revision for a failed reload/rollback; bound historical key files.
++        NativeLinkStore.configDirectory.listFiles()?.filter {
++            it.name.endsWith(".json") && it.name != "${configuration.revision}.json" && it.name != "${before.revision}.json"
++        }?.forEach { it.delete() }
++    }
++
++    suspend fun enrollPending() {
++        val before = NativeLinkStore.read()
++        require(!before.registered && before.invitation.isNotEmpty())
++        val configuration = NativeLinkApi.enroll(before)
++        stage(configuration)
++        // A user can stop while the HTTP request is in flight. Enrollment remains durable,
++        // but manualStop is preserved and no service is automatically started afterward.
++        commit(configuration, applied = false)
++    }
++
++    suspend fun selectManagedProfile() {
++        Settings.dataStore.initialize()
++        val state = NativeLinkStore.read()
++        check(state.registered && state.blockedReason.isEmpty())
++        val profile = ProfileManager.get(state.profileId) ?: throw NativeLinkFailure("config_invalid")
++        check(profile.typed.path == path(state.revision).path)
++        Settings.selectedProfile = profile.id
++        Settings.serviceMode = ServiceMode.VPN
++        Settings.dataStore.flush()
++    }
++}
+diff --git a/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkSession.kt b/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkSession.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..edc8ca38d8cd7fae42875f316ad388083df55f6b
+--- /dev/null
++++ b/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkSession.kt
+@@ -0,0 +1,100 @@
++package io.nekohasekai.sfa.nativelink
++
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
++import kotlinx.coroutines.channels.Channel
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.isActive
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withTimeoutOrNull
++
++/** Lives exactly as long as one running BoxService. Never launches/restarts a service. */
++class NativeLinkSession(
++    private val applyConfiguration: suspend (NativeLinkConfiguration) -> Unit,
++    private val stopRevoked: suspend () -> Unit,
++) {
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++    private val refreshRequests = Channel<Unit>(Channel.CONFLATED)
++    private var job: Job? = null
++
++    fun start() {
++        if (job != null) return
++        job = scope.launch {
++            val initial = NativeLinkStore.read()
++            if (!initial.canRun || NativeLinkEvents.stopRequested) return@launch
++            // This method is invoked only after core start AND platform permission checks.
++            NativeLinkStore.update {
++                it.copy(appliedRevision = initial.revision, acknowledgedRevision = "")
++            }
++            NativeLinkEvents.post("running", "服务运行中 · ${NativeLinkEvents.modeName(initial.mode)}")
++            while (isActive) {
++                var requestedDeviceId = ""
++                try {
++                    val state = NativeLinkStore.read()
++                    if (!state.canRun || NativeLinkEvents.stopRequested) return@launch
++                    requestedDeviceId = state.deviceId
++                    val desired = NativeLinkApi.configuration(state)
++                    currentCoroutineContext().ensureActive()
++                    if (desired.revision != state.revision) {
++                        NativeLinkProfiles.stage(desired)
++                        currentCoroutineContext().ensureActive()
++                        if (!NativeLinkStore.read().canRun || NativeLinkEvents.stopRequested) return@launch
++                        // Direct owner callback, never commandClient.serviceReload(): that
++                        // would recursively enter the same service and can deadlock.
++                        applyConfiguration(desired)
++                    }
++                    currentCoroutineContext().ensureActive()
++                    val applied = NativeLinkStore.read()
++                    if (!applied.canRun || NativeLinkEvents.stopRequested) return@launch
++                    if (applied.appliedRevision.isNotEmpty() && applied.appliedRevision == applied.revision &&
++                        applied.acknowledgedRevision != applied.appliedRevision
++                    ) {
++                        NativeLinkApi.acknowledge(applied, applied.appliedRevision)
++                        currentCoroutineContext().ensureActive()
++                        NativeLinkStore.update {
++                            if (it.canRun && !NativeLinkEvents.stopRequested && it.appliedRevision == applied.appliedRevision) {
++                                it.copy(acknowledgedRevision = applied.appliedRevision)
++                            } else {
++                                it
++                            }
++                        }
++                    }
++                    NativeLinkEvents.post("running", "服务运行中 · ${NativeLinkEvents.modeName(applied.mode)}")
++                } catch (cancelled: CancellationException) {
++                    throw cancelled
++                } catch (error: Exception) {
++                    // A blocking TLS request can complete after Stop cancelled this scope.
++                    // Never let that obsolete response revoke a newly activated identity.
++                    currentCoroutineContext().ensureActive()
++                    val current = NativeLinkStore.read()
++                    if (current.deviceId != requestedDeviceId || !current.canRun || NativeLinkEvents.stopRequested) return@launch
++                    if (error is NativeLinkFailure && error.httpStatus in setOf(401, 410)) {
++                        if (!NativeLinkStore.block(if (error.httpStatus == 410) "revoked" else "unauthorized", requestedDeviceId)) return@launch
++                        NativeLinkEvents.post("blocked", NativeLinkApi.message(error))
++                        stopRevoked()
++                        return@launch
++                    }
++                    if (NativeLinkStore.read().canRun && !NativeLinkEvents.stopRequested) {
++                        NativeLinkEvents.post("running", "服务继续运行；配置同步未完成。${NativeLinkApi.message(error)}")
++                    }
++                }
++                // Fixed, bounded retry. Stopped/offline devices never claim remote mode changes.
++                withTimeoutOrNull(30000L) { refreshRequests.receive() }
++            }
++        }
++    }
++
++    fun requestRefresh() {
++        refreshRequests.trySend(Unit)
++    }
++
++    fun close() {
++        scope.cancel()
++        refreshRequests.close()
++    }
++}
+diff --git a/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkState.kt b/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkState.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..cccbc21dbc26ec25ead3328ee198e1368b9f6c6f
+--- /dev/null
++++ b/app/src/main/java/io/nekohasekai/sfa/nativelink/NativeLinkState.kt
+@@ -0,0 +1,235 @@
++package io.nekohasekai.sfa.nativelink
++
++import android.security.keystore.KeyGenParameterSpec
++import android.security.keystore.KeyProperties
++import android.util.AtomicFile
++import android.util.Base64
++import io.nekohasekai.sfa.Application
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import org.json.JSONObject
++import java.io.File
++import java.security.KeyStore
++import java.security.SecureRandom
++import java.util.UUID
++import java.util.concurrent.atomic.AtomicLong
++import javax.crypto.Cipher
++import javax.crypto.KeyGenerator
++import javax.crypto.SecretKey
++import javax.crypto.spec.GCMParameterSpec
++
++/** Never include credentials in toString(), log messages, savedInstanceState or backups. */
++data class NativeLinkState(
++    val apiUrl: String = "",
++    val caPem: String = "",
++    val invitation: String = "",
++    val routerName: String = "",
++    val deviceName: String = "",
++    val deviceId: String = "",
++    val deviceSecret: String = "",
++    val registered: Boolean = false,
++    val blockedReason: String = "",
++    val manualStop: Boolean = false,
++    val notificationPrompted: Boolean = false,
++    val profileId: Long = -1L,
++    val revision: String = "",
++    val mode: String = "",
++    val appliedRevision: String = "",
++    val acknowledgedRevision: String = "",
++) {
++    val canRun: Boolean get() = registered && blockedReason.isEmpty() && !manualStop && profileId > 0
++
++    override fun toString(): String = "NativeLinkState(redacted)"
++
++    fun toJSON(): JSONObject = JSONObject().apply {
++        put("api_url", apiUrl)
++        put("ca_pem", caPem)
++        put("invitation", invitation)
++        put("router_name", routerName)
++        put("device_name", deviceName)
++        put("device_id", deviceId)
++        put("device_secret", deviceSecret)
++        put("registered", registered)
++        put("blocked_reason", blockedReason)
++        put("manual_stop", manualStop)
++        put("notification_prompted", notificationPrompted)
++        put("profile_id", profileId)
++        put("revision", revision)
++        put("mode", mode)
++        put("applied_revision", appliedRevision)
++        put("acknowledged_revision", acknowledgedRevision)
++    }
++
++    companion object {
++        fun fromJSON(value: JSONObject) = NativeLinkState(
++            apiUrl = value.optString("api_url"),
++            caPem = value.optString("ca_pem"),
++            invitation = value.optString("invitation"),
++            routerName = value.optString("router_name"),
++            deviceName = value.optString("device_name"),
++            deviceId = value.optString("device_id"),
++            deviceSecret = value.optString("device_secret"),
++            registered = value.optBoolean("registered"),
++            blockedReason = value.optString("blocked_reason"),
++            manualStop = value.optBoolean("manual_stop"),
++            notificationPrompted = value.optBoolean("notification_prompted"),
++            profileId = value.optLong("profile_id", -1L),
++            revision = value.optString("revision"),
++            mode = value.optString("mode"),
++            appliedRevision = value.optString("applied_revision"),
++            acknowledgedRevision = value.optString("acknowledged_revision"),
++        )
++    }
++}
++
++/** One process-wide lock protects read/modify/write and durable identity creation. */
++object NativeLinkStore {
++    private val directory: File
++        get() = File(Application.application.noBackupFilesDir, "nativelink").also { check(it.mkdirs() || it.isDirectory) }
++
++    val configDirectory: File
++        get() = File(directory, "configs").also { check(it.mkdirs() || it.isDirectory) }
++
++    private val stateFile: AtomicFile get() = AtomicFile(File(directory, "state.enc"))
++    private val keyAlias: String get() = Application.application.packageName + ".nativelink.state.v1"
++
++    private fun encryptionKey(): SecretKey {
++        val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
++        (keys.getKey(keyAlias, null) as? SecretKey)?.let { return it }
++        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
++            init(
++                KeyGenParameterSpec.Builder(
++                    keyAlias,
++                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
++                ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
++                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
++                    .setKeySize(256)
++                    .setRandomizedEncryptionRequired(true)
++                    .build(),
++            )
++        }.generateKey()
++    }
++
++    @Synchronized
++    fun read(): NativeLinkState {
++        val file = stateFile
++        if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) return NativeLinkState()
++        // A corrupt/inaccessible identity is an error, never a reason to silently create another.
++        val encoded = file.openRead().use { stream ->
++            val bytes = ByteArray(65537)
++            var used = 0
++            while (used < bytes.size) {
++                val count = stream.read(bytes, used, bytes.size - used)
++                if (count < 0) break
++                used += count
++            }
++            val bounded = bytes.copyOf(used)
++            require(bounded.size in 29..65536)
++            bounded
++        }
++        require(encoded[0] == 1.toByte())
++        val iv = encoded.copyOfRange(1, 13)
++        val plain = Cipher.getInstance("AES/GCM/NoPadding").run {
++            init(Cipher.DECRYPT_MODE, encryptionKey(), GCMParameterSpec(128, iv))
++            doFinal(encoded, 13, encoded.size - 13)
++        }
++        return NativeLinkState.fromJSON(JSONObject(plain.toString(Charsets.UTF_8)))
++    }
++
++    @Synchronized
++    fun update(transform: (NativeLinkState) -> NativeLinkState): NativeLinkState {
++        val updated = transform(read())
++        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
++        cipher.init(Cipher.ENCRYPT_MODE, encryptionKey())
++        require(cipher.iv.size == 12)
++        val bytes = byteArrayOf(1) + cipher.iv + cipher.doFinal(updated.toJSON().toString().toByteArray(Charsets.UTF_8))
++        val file = stateFile
++        val stream = file.startWrite()
++        try {
++            stream.write(bytes)
++            file.finishWrite(stream)
++        } catch (error: Exception) {
++            file.failWrite(stream)
++            throw error
++        }
++        return updated
++    }
++
++    @Synchronized
++    fun prepareBootstrap(bootstrap: NativeLinkBootstrap, deviceName: String): NativeLinkState {
++        val current = read()
++        require(!current.registered || current.blockedReason.isNotEmpty())
++        val reusePending = current.blockedReason.isEmpty() &&
++            current.apiUrl == bootstrap.apiUrl && current.caPem == bootstrap.caPem && current.invitation == bootstrap.invitation &&
++            current.deviceId.isNotEmpty() && current.deviceSecret.isNotEmpty()
++        val id = if (reusePending) current.deviceId else UUID.randomUUID().toString()
++        val secret = if (reusePending) current.deviceSecret else {
++            val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
++            Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
++        }
++        // Persist before POST so timeout/restart retries keep the same identity and invitation.
++        return update {
++            NativeLinkState(
++                apiUrl = bootstrap.apiUrl,
++                caPem = bootstrap.caPem,
++                invitation = bootstrap.invitation,
++                routerName = bootstrap.displayName,
++                deviceName = deviceName,
++                deviceId = id,
++                deviceSecret = secret,
++                notificationPrompted = current.notificationPrompted,
++            )
++        }
++    }
++
++    fun stopManually() = update { it.copy(manualStop = true) }
++
++    @Synchronized
++    fun block(reason: String, expectedDeviceId: String): Boolean {
++        val current = read()
++        if (current.deviceId != expectedDeviceId || !current.canRun || NativeLinkEvents.stopRequested) return false
++        update {
++            it.copy(blockedReason = reason, manualStop = true, invitation = "", appliedRevision = "", acknowledgedRevision = "")
++        }
++        return true
++    }
++}
++
++data class NativeLinkNotice(val phase: String = "stopped", val message: String = "尚未连接", val sequence: Long = 0)
++
++object NativeLinkEvents {
++    @Volatile var stopRequested: Boolean = false
++        private set
++    @Volatile var serviceActive: Boolean = false
++        private set
++    private val mutable = MutableStateFlow(NativeLinkNotice())
++    private val sequence = AtomicLong()
++    val notices = mutable.asStateFlow()
++
++    fun post(phase: String, message: String) {
++        mutable.value = NativeLinkNotice(phase, message, sequence.incrementAndGet())
++    }
++
++    fun requestStop() {
++        stopRequested = true
++    }
++
++    fun allowStart() {
++        stopRequested = false
++    }
++
++    fun serviceStarted() {
++        serviceActive = true
++    }
++
++    fun serviceStopped() {
++        serviceActive = false
++    }
++
++    fun modeName(mode: String): String = when (mode) {
++        "access" -> "手机使用路由器出口"
++        "lend" -> "路由器借用手机出口"
++        "both" -> "双向互为出口"
++        else -> "等待路由器配置"
++    }
++}
+diff --git a/app/src/main/res/drawable/ic_nativelink.xml b/app/src/main/res/drawable/ic_nativelink.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..69b508c25e0f036429411c6474840e6759984351
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_nativelink.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="utf-8"?>
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="48dp"
++    android:height="48dp"
++    android:viewportWidth="48"
++    android:viewportHeight="48">
++    <path android:fillColor="#155EEF" android:pathData="M6,4h36a2,2 0,0 1,2 2v36a2,2 0,0 1,-2 2H6a2,2 0,0 1,-2 -2V6a2,2 0,0 1,2 -2z" />
++    <path android:fillColor="#FFFFFF" android:pathData="M12,13h5l14,17V13h5v22h-5L17,18v17h-5z" />
++</vector>
+diff --git a/app/src/main/assets/nativelink-template.json b/app/src/main/assets/nativelink-template.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..24fa8897c5d4f6293ff9ea21cec2bb1b280cdf02
+--- /dev/null
++++ b/app/src/main/assets/nativelink-template.json
+@@ -0,0 +1,10 @@
++{
++  "schema_version": 1,
++  "product": "NativeLink",
++  "platform": "android",
++  "template_protocol": "nativelink-bootstrap-v1",
++  "bootstrap_resource": "router-bootstrap.json",
++  "supports_router_ca": true,
++  "core_commit": "36c518d82febfc36a2ce65ab5557ab14948e9afa",
++  "client_commit": "f8d872366f15945f2bde7ebd2f8c47079ff36494"
++}

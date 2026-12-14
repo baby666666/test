@@ -1,0 +1,178 @@
+#!/bin/bash
+# NativeRouting /Action/call already performs session and per-module permission
+# checks. This adapter only reaches the private local NativeLink Unix socket.
+set -euo pipefail
+NL_BIN=/usr/ikuai/bin/nativelink
+NL_SERVICE=/usr/ikuai/script/nativelink_service.sh
+TYPE=devices
+device_id=
+mode=
+job_id=
+offset=0
+artifact=
+payload_b64=
+target=router
+__seen=,
+
+__admin()
+{
+    local socket=/tmp/iktmp/nativelink/admin.sock
+    if [ -r /etc/mnt/ikuai/nativelink/settings.json ]; then
+        socket=$(jq -e -r '.admin_socket // "/tmp/iktmp/nativelink/admin.sock"' /etc/mnt/ikuai/nativelink/settings.json) || return 1
+    fi
+    [[ "$socket" = /* ]] || return 1
+    "$NL_BIN" admin -socket "$socket" "$@"
+}
+
+__only_params()
+{
+    local key
+    for key in TYPE device_id mode job_id offset artifact payload_b64 target; do
+        if [[ "$__seen" = *",$key,"* ]] && [[ ",$1," != *",$key,"* ]]; then
+            return 1
+        fi
+    done
+}
+
+__validate_job()
+{
+    [[ "$job_id" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]]
+}
+
+__build_payload()
+{
+    __only_params payload_b64,target || return 1
+    [ -n "$payload_b64" ] && [ "${#payload_b64}" -le 65536 ] || return 1
+    # Native function arguments are word-split by the original dispatcher.
+    # One bounded base64 value safely carries JSON and optional PEM newlines.
+    # The Go command validates the decoded JSON and never accepts shell text.
+    [[ "$payload_b64" =~ ^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$ ]] || return 1
+    printf '%s' "$payload_b64" | base64 -d | __build "$1"
+}
+
+__build()
+{
+    case "$target" in router|android|ios) ;; *) return 1 ;; esac
+    if [ "$target" = router ]; then
+        "$NL_BIN" build "$@"
+    else
+        "$NL_BIN" build -target "$target" "$@"
+    fi
+}
+
+show()
+{
+    case "$TYPE" in
+        devices)
+            __only_params TYPE || return 1
+            __admin devices
+            ;;
+        builder)
+            __only_params TYPE,target || return 1
+            __build config
+            ;;
+        setup)
+            __only_params TYPE || return 1
+            "$NL_BIN" setup show
+            ;;
+        build_jobs)
+            __only_params TYPE,target || return 1
+            __build jobs
+            ;;
+        build_status)
+            __only_params TYPE,job_id,target || return 1
+            __validate_job || return 1
+            __build status "$job_id"
+            ;;
+        build_log)
+            __only_params TYPE,job_id,offset,target || return 1
+            __validate_job || return 1
+            [[ "$offset" =~ ^(0|[1-9][0-9]{0,9})$ ]] || return 1
+            __build log "$job_id" "$offset"
+            ;;
+        build_download)
+            __only_params TYPE,job_id,artifact,target || return 1
+            __validate_job || return 1
+            [[ "$artifact" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$ ]] || return 1
+            __build download "$job_id" "$artifact"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+build_config()
+{
+    __build_payload configure
+}
+
+build_start()
+{
+    __build_payload start
+}
+
+setup()
+{
+    __only_params payload_b64 || return 1
+    [ -n "$payload_b64" ] && [ "${#payload_b64}" -le 65536 ] || return 1
+    [[ "$payload_b64" =~ ^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$ ]] || return 1
+    printf '%s' "$payload_b64" | base64 -d | "$NL_BIN" setup configure
+    "$NL_SERVICE" start
+}
+
+edit()
+{
+    __only_params device_id,mode || return 1
+    __validate_id
+    case "$mode" in access|lend|both) ;; *) return 1 ;; esac
+    __admin mode "$device_id" "$mode"
+}
+
+retry()
+{
+    __only_params device_id || return 1
+    __validate_id
+    __admin retry "$device_id"
+}
+
+revoke()
+{
+    __only_params device_id || return 1
+    __validate_id
+    __admin revoke "$device_id"
+}
+
+__validate_id()
+{
+    [[ "$device_id" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]
+}
+
+action="${1:-}"
+[ "$#" -ge 1 ] || exit 1
+shift
+for arg in "$@"; do
+    key="${arg%%=*}"
+    [ "$arg" != "$key" ] || exit 1
+    [[ "$__seen" != *",$key,"* ]] || exit 1
+    __seen+="$key,"
+    case "$arg" in
+        TYPE=*) TYPE="${arg#*=}" ;;
+        device_id=*) device_id="${arg#*=}" ;;
+        mode=*) mode="${arg#*=}" ;;
+        job_id=*) job_id="${arg#*=}" ;;
+        offset=*) offset="${arg#*=}" ;;
+        artifact=*) artifact="${arg#*=}" ;;
+        payload_b64=*) payload_b64="${arg#*=}" ;;
+        target=*) target="${arg#*=}" ;;
+        *) exit 1 ;;
+    esac
+done
+case "$action" in
+    show) show ;;
+    edit) edit ;;
+    retry) retry ;;
+    revoke) revoke ;;
+    build_config) build_config ;;
+    build_start) build_start ;;
+    setup) setup ;;
+    *) exit 1 ;;
+esac

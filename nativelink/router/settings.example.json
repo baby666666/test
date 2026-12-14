@@ -1,0 +1,11 @@
+{
+  "listen": ":19443",
+  "api_url": "https://router.example:19443",
+  "wireguard_endpoint_ipv4": "192.0.2.1",
+  "tls_cert_file": "/etc/mnt/ikuai/nativelink/server.crt",
+  "tls_key_file": "/etc/mnt/ikuai/nativelink/server.key",
+  "state_file": "/etc/mnt/ikuai/nativelink/state.json",
+  "admin_socket": "/tmp/iktmp/nativelink/admin.sock",
+  "native_api": "/usr/ikuai/function/func_api.sh",
+  "bootstrap_ca_file": ""
+}

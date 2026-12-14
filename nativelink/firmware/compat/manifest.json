@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "baseline": "NativeRouting-1.0-Formal-AI-Rebuild frozen source",
+  "baseline_files": {
+    "materials/tests/native-dns-refusal-unit.py": "ecff7489c7f5e740fa24acf69b1750a692c57e5fba3258477d4a9b8839312653",
+    "materials/tests/native-dns-timeout-unit.py": "90a440800c426fce090c7b35ad7ac97e2d9a0ea546b907b9c2aa8ec96cd29824",
+    "tools/run_host_tests.py": "74aa2c9faba38e35d0261017792d1d57a30c8dfb436c26460136c22f4b2c74c3"
+  },
+  "patch": "fixture-adapter.patch",
+  "patch_sha256": "e8aab2416d8d09c14b28ec7fa88d1fbd5aa23e58eb139ffcc738fc5d5b6fa97d",
+  "new_files": {
+    "materials/tests/native_sanitizer_guest.py": "e508127716e1a81319c041e85d26ede41fc24e8594b0b798d6349a45f08516e4"
+  },
+  "purpose": "Execute the same sanitized DNS fixture in an isolated candidate VM; preserve C source, assertions, compiler instrumentation and the 20-second unit timeout. Outer timeout includes VM startup. All 42 original commands remain mandatory."
+}

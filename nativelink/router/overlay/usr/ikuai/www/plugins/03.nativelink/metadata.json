@@ -1,0 +1,10 @@
+{
+  "name": "03.nativelink",
+  "alias": "NativeLink 手机线路与安装包",
+  "manufacturer": "NativeRouting",
+  "version": "0.2.0-dev",
+  "type": "internal",
+  "compatibility": ["all"],
+  "description": "管理手机与路由器的网络用途，编译 x86_64 固件，并使用定制模板生成绑定路由器的 Android APK 与 iOS IPA。",
+  "scripts": []
+}

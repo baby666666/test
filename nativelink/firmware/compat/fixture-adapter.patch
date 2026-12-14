@@ -1,0 +1,90 @@
+--- a/materials/tests/native-dns-refusal-unit.py
++++ b/materials/tests/native-dns-refusal-unit.py
+@@ -232,9 +232,20 @@
+     build = subprocess.run(cc + ['-std=c11', '-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-Wall', '-Wextra', str(unit), '-o', str(binary)], capture_output=True, text=True)
+     if build.returncode:
+         raise SystemExit(build.stderr)
+-    result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20)
+-report = {'passed': result.returncode == 0, 'returncode': result.returncode, 'scope': 'Extracted real C ingress, parser, admission, dispatcher, cleanup, refusal, TCP read/write loop and policy resume; controlled clock/socket I/O; ASan/UBSan host run, no physical client reproduction', 'source_sha256': hashlib.sha256(source.encode()).hexdigest(), 'control_sha256': hashlib.sha256(control.encode()).hexdigest(), 'limits_sha256': hashlib.sha256(limits.encode()).hexdigest(), 'output': (result.stdout + result.stderr).strip()}
++    execution = {'kind': 'host'}
++    if os.environ.get('NR_DNS_SANITIZER_GUEST_JSON'):
++        from native_sanitizer_guest import execute
++        result, execution = execute(binary, unit, cc, {
++            'source_sha256': hashlib.sha256(source.encode()).hexdigest(),
++            'control_sha256': hashlib.sha256(control.encode()).hexdigest(),
++            'limits_sha256': hashlib.sha256(limits.encode()).hexdigest(),
++        })
++    else:
++        result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20)
++report = {'passed': result.returncode == 0, 'returncode': result.returncode, 'scope': 'Extracted real C ingress, parser, admission, dispatcher, cleanup, refusal, TCP read/write loop and policy resume; controlled clock/socket I/O; ASan/UBSan with unchanged production C; execution environment is recorded separately; no physical client reproduction', 'source_sha256': hashlib.sha256(source.encode()).hexdigest(), 'control_sha256': hashlib.sha256(control.encode()).hexdigest(), 'limits_sha256': hashlib.sha256(limits.encode()).hexdigest(), 'output': (result.stdout + result.stderr).strip()}
++report['execution'] = execution
+ if args.report:
+     args.report.write_text(json.dumps(report, indent=2) + '\n')
+ print(report['output'])
++print('Sanitizer execution: ' + json.dumps(execution, sort_keys=True))
+ raise SystemExit(0 if report['passed'] else 1)
+--- a/materials/tests/native-dns-timeout-unit.py
++++ b/materials/tests/native-dns-timeout-unit.py
+@@ -161,9 +161,9 @@
+ # Keep ingress rejection covered by the existing mandatory host/package gate.
+ # A separate executable enables sanitizer coverage without changing the legacy
+ # timeout fixtures or their individual expected results.
+-ingress = subprocess.run([sys.executable, str(Path(__file__).with_name("native-dns-refusal-unit.py")), "--source", str(args.source.resolve())], capture_output=True, text=True, timeout=60)
++ingress = subprocess.run([sys.executable, str(Path(__file__).with_name("native-dns-refusal-unit.py")), "--source", str(args.source.resolve())], capture_output=True, text=True, timeout=900 if os.environ.get("NR_DNS_SANITIZER_GUEST_JSON") else 60)
+ results.append({"case": "refusal_ingress_lifecycle", "passed": ingress.returncode == 0, "returncode": ingress.returncode, "output": (ingress.stdout + ingress.stderr).strip()})
+-report = {"passed": all(row["passed"] for row in results), "source": str(args.source.resolve()), "source_sha256": hashlib.sha256(source.encode()).hexdigest(), "control_sha256": hashlib.sha256(control.encode()).hexdigest(), "scope": "Real extracted C parser/failure/cleanup/resume functions and actual event-loop expiry branch; mandatory sanitized ingress/refusal lifecycle suite; mocked clock and socket I/O; no router/kernel/network or production mutation", "cases": results}
++report = {"passed": all(row["passed"] for row in results), "source": str(args.source.resolve()), "source_sha256": hashlib.sha256(source.encode()).hexdigest(), "control_sha256": hashlib.sha256(control.encode()).hexdigest(), "scope": "Real extracted C parser/failure/cleanup/resume functions and actual event-loop expiry branch; mandatory sanitized ingress/refusal lifecycle suite; mocked DNS clock/socket I/O; sanitized lifecycle execution is host or isolated Linux QEMU as recorded in its result; no physical client or production mutation", "cases": results}
+ if args.report:
+     args.report.write_text(json.dumps(report, indent=2) + "\n")
+ for row in results:
+--- a/tools/run_host_tests.py
++++ b/tools/run_host_tests.py
+@@ -3,7 +3,9 @@
+ 
+ Use a completed tools/rebuild.py workdir for Lua and the three original vendor
+ fixtures. Firmware shell functions run only inside their existing mock harnesses.
+-VM/browser/live traffic checks are separate and are not claimed by this report.
++The explicit local guest option only moves the sanitized DNS unit's execution
++to a disposable QEMU Linux guest; firmware boot, browser and live traffic
++acceptance remain separate and are not claimed by this report.
+ """
+ import argparse
+ import hashlib
+@@ -25,6 +27,7 @@
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('--workdir', type=Path, required=True)
+     parser.add_argument('--report', type=Path, required=True, help='New file outside the checkout')
++    parser.add_argument('--dns-sanitizer-guest-config', type=Path, help='Private fixed local QEMU execution context for the unchanged sanitized DNS C unit')
+     args = parser.parse_args()
+     assert shutil.which('gawk'), 'GNU awk (gawk) is required; skipped monitor tests are not a complete pass'
+     awk = subprocess.run(['awk', '--version'], capture_output=True, text=True)
+@@ -75,6 +78,13 @@
+                      ['node', str(M / 'web-src/tests/router-time-vue-unit.js'), str(fixtures['vendor'])],
+                      ['node', str(M / 'web-src/tests/wg-mobile-vue-unit.js'), str(fixtures['vendor'])]]
+         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
++        env.pop('NR_DNS_SANITIZER_GUEST_JSON', None)
++        guest_context_sha256 = None
++        if args.dns_sanitizer_guest_config is not None:
++            context = args.dns_sanitizer_guest_config.resolve()
++            assert context.is_file() and context.stat().st_size <= 16384, 'A bounded local guest context is required'
++            env['NR_DNS_SANITIZER_GUEST_JSON'] = str(context)
++            guest_context_sha256 = hashlib.sha256(context.read_bytes()).hexdigest()
+         for command in commands:
+             name = str(Path(command[1]).relative_to(ROOT))
+             print('Running ' + name, flush=True)
+@@ -86,12 +96,13 @@
+             summary = {'passed': all(x['returncode'] == 0 and not x['skipped'] for x in results),
+                        'completed_commands': len(results), 'planned_commands': len(commands),
+                        'material_manifest_sha256': hashlib.sha256((M / 'SHA256SUMS').read_bytes()).hexdigest(),
+-                       'scope': 'Host tests only; VM boot, browser interaction and real traffic are separate.',
++                       'scope': ('Host-orchestrated tests; the unchanged sanitized DNS C lifecycle unit executes in isolated local Linux QEMU with matching runtime and active ASan/UBSan/LSan canaries; browser interaction and real traffic are separate.' if guest_context_sha256 else 'Host tests only; VM boot, browser interaction and real traffic are separate.'),
++                       'dns_sanitizer_execution': {'kind': 'isolated-local-qemu' if guest_context_sha256 else 'host', 'context_sha256': guest_context_sha256},
+                        'results': results}
+             report.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n')
+             if result.returncode or skipped:
+                 raise SystemExit(result.returncode or 1)
+-        print('PASS: all %d host test commands completed.' % len(commands), flush=True)
++        print('PASS: all %d host-orchestrated test commands completed.' % len(commands), flush=True)
+ 
+ 
+ if __name__ == '__main__':

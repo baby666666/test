@@ -1,0 +1,12 @@
+/build/
+/work/
+/private/
+router-bootstrap.json
+*.p12
+*.p8
+*.mobileprovision
+*.jks
+*.keystore
+*.xcarchive
+*.ipa
+*.apk

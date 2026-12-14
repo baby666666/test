@@ -1,0 +1,661 @@
+{
+  "description": "Generated from unchanged NativeRouting Release v1.0 JavaScript. Keys are deterministic public test fixtures, never live credentials.",
+  "source_release": "https://github.com/baby666666/test/releases/tag/v1.0",
+  "source_sha256": {
+    "wg-singbox.js": "115ec373be6abf97810bfd92e8f82f525546b697965abe20be2b13d4eb4ec149",
+    "wg-client-config.js": "041c5c86450978b6e052e9e0dba3816e82606d74cf37f3aaf2d6d1f5ed49bf30"
+  },
+  "cases": [
+    {
+      "name": "lend",
+      "snapshot": {
+        "peer": {
+          "id": 22,
+          "interface": "wg1",
+          "enabled": "yes",
+          "comment": "nativelink:c901e6d2-8cb8-4ff4-b7e3-e17ada188bf5",
+          "exit_peer": "yes",
+          "native_role": "lend",
+          "allowips": "10.100.1.2/32",
+          "peer_privatekey": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+          "peer_publickey": "c3TqhErklrE1g1Tm/31cmiuD7/ozVqWF2NNaV8Ue0Hg=",
+          "presharedkey": "",
+          "client_endpoint": "203.0.113.10",
+          "client_dns": "10.100.1.1",
+          "keepalive": 25,
+          "site_local": "",
+          "site_remote": "",
+          "endpoint": "",
+          "endpoint_port": ""
+        },
+        "iface": {
+          "id": 11,
+          "name": "wg1",
+          "enabled": "yes",
+          "interface": "auto",
+          "local_address": "10.100.1.1/24",
+          "local_listenport": 50001,
+          "local_publickey": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+          "local_privatekey": "SERVER_PRIVATE_SENTINEL",
+          "keepalive": 10,
+          "mtu": 1360
+        },
+        "keypair_valid": true
+      },
+      "config": {
+        "log": {
+          "level": "warn"
+        },
+        "endpoints": [
+          {
+            "type": "wireguard",
+            "tag": "router-wg",
+            "system": false,
+            "mtu": 1360,
+            "address": [
+              "10.100.1.2/32"
+            ],
+            "private_key": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+            "peers": [
+              {
+                "address": "203.0.113.10",
+                "port": 50001,
+                "public_key": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+                "allowed_ips": [
+                  "0.0.0.0/0"
+                ],
+                "persistent_keepalive_interval": 25
+              }
+            ]
+          }
+        ],
+        "outbounds": [
+          {
+            "type": "direct",
+            "tag": "phone-internet"
+          }
+        ],
+        "route": {
+          "auto_detect_interface": true,
+          "rules": [
+            {
+              "ip_version": 6,
+              "action": "reject"
+            },
+            {
+              "inbound": "router-wg",
+              "action": "route",
+              "outbound": "phone-internet"
+            }
+          ],
+          "final": "phone-internet"
+        }
+      }
+    },
+    {
+      "name": "access",
+      "snapshot": {
+        "peer": {
+          "id": 22,
+          "interface": "wg1",
+          "enabled": "yes",
+          "comment": "nativelink:c901e6d2-8cb8-4ff4-b7e3-e17ada188bf5",
+          "exit_peer": "no",
+          "native_role": "access",
+          "allowips": "10.100.1.2/32",
+          "peer_privatekey": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+          "peer_publickey": "c3TqhErklrE1g1Tm/31cmiuD7/ozVqWF2NNaV8Ue0Hg=",
+          "presharedkey": "",
+          "client_endpoint": "203.0.113.10",
+          "client_dns": "10.100.1.1",
+          "keepalive": 25,
+          "site_local": "",
+          "site_remote": "",
+          "endpoint": "",
+          "endpoint_port": ""
+        },
+        "iface": {
+          "id": 11,
+          "name": "wg1",
+          "enabled": "yes",
+          "interface": "auto",
+          "local_address": "10.100.1.1/24",
+          "local_listenport": 50001,
+          "local_publickey": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+          "local_privatekey": "SERVER_PRIVATE_SENTINEL",
+          "keepalive": 10,
+          "mtu": 1360
+        },
+        "keypair_valid": true
+      },
+      "config": {
+        "log": {
+          "level": "warn"
+        },
+        "dns": {
+          "servers": [
+            {
+              "type": "udp",
+              "tag": "router-dns",
+              "server": "10.100.1.1",
+              "detour": "router-wg"
+            }
+          ],
+          "strategy": "ipv4_only",
+          "final": "router-dns"
+        },
+        "inbounds": [
+          {
+            "type": "tun",
+            "tag": "phone-tun",
+            "mtu": 4064,
+            "address": [
+              "198.18.0.1/30",
+              "fdfe:dcba:9876::1/126"
+            ],
+            "auto_route": true,
+            "stack": "gvisor",
+            "route_exclude_address": [
+              "203.0.113.10/32"
+            ]
+          }
+        ],
+        "endpoints": [
+          {
+            "type": "wireguard",
+            "tag": "router-wg",
+            "system": false,
+            "mtu": 1360,
+            "address": [
+              "10.100.1.2/32"
+            ],
+            "private_key": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+            "peers": [
+              {
+                "address": "203.0.113.10",
+                "port": 50001,
+                "public_key": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+                "allowed_ips": [
+                  "0.0.0.0/0"
+                ],
+                "persistent_keepalive_interval": 25
+              }
+            ]
+          }
+        ],
+        "outbounds": [
+          {
+            "type": "direct",
+            "tag": "phone-internet"
+          }
+        ],
+        "route": {
+          "auto_detect_interface": true,
+          "rules": [
+            {
+              "inbound": "phone-tun",
+              "port": 53,
+              "action": "hijack-dns"
+            },
+            {
+              "ip_version": 6,
+              "action": "reject"
+            },
+            {
+              "inbound": "router-wg",
+              "action": "reject"
+            }
+          ],
+          "final": "router-wg",
+          "default_domain_resolver": "router-dns"
+        }
+      }
+    },
+    {
+      "name": "both",
+      "snapshot": {
+        "peer": {
+          "id": 22,
+          "interface": "wg1",
+          "enabled": "yes",
+          "comment": "nativelink:c901e6d2-8cb8-4ff4-b7e3-e17ada188bf5",
+          "exit_peer": "yes",
+          "native_role": "both",
+          "allowips": "10.100.1.2/32",
+          "peer_privatekey": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+          "peer_publickey": "c3TqhErklrE1g1Tm/31cmiuD7/ozVqWF2NNaV8Ue0Hg=",
+          "presharedkey": "",
+          "client_endpoint": "203.0.113.10",
+          "client_dns": "10.100.1.1",
+          "keepalive": 25,
+          "site_local": "",
+          "site_remote": "",
+          "endpoint": "",
+          "endpoint_port": ""
+        },
+        "iface": {
+          "id": 11,
+          "name": "wg1",
+          "enabled": "yes",
+          "interface": "auto",
+          "local_address": "10.100.1.1/24",
+          "local_listenport": 50001,
+          "local_publickey": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+          "local_privatekey": "SERVER_PRIVATE_SENTINEL",
+          "keepalive": 10,
+          "mtu": 1360
+        },
+        "keypair_valid": true
+      },
+      "config": {
+        "log": {
+          "level": "warn"
+        },
+        "dns": {
+          "servers": [
+            {
+              "type": "udp",
+              "tag": "router-dns",
+              "server": "10.100.1.1",
+              "detour": "router-wg"
+            }
+          ],
+          "strategy": "ipv4_only",
+          "final": "router-dns"
+        },
+        "inbounds": [
+          {
+            "type": "tun",
+            "tag": "phone-tun",
+            "mtu": 4064,
+            "address": [
+              "198.18.0.1/30",
+              "fdfe:dcba:9876::1/126"
+            ],
+            "auto_route": true,
+            "stack": "gvisor",
+            "route_exclude_address": [
+              "203.0.113.10/32"
+            ]
+          }
+        ],
+        "endpoints": [
+          {
+            "type": "wireguard",
+            "tag": "router-wg",
+            "system": false,
+            "mtu": 1360,
+            "address": [
+              "10.100.1.2/32"
+            ],
+            "private_key": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+            "peers": [
+              {
+                "address": "203.0.113.10",
+                "port": 50001,
+                "public_key": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+                "allowed_ips": [
+                  "0.0.0.0/0"
+                ],
+                "persistent_keepalive_interval": 25
+              }
+            ]
+          }
+        ],
+        "outbounds": [
+          {
+            "type": "direct",
+            "tag": "phone-internet"
+          }
+        ],
+        "route": {
+          "auto_detect_interface": true,
+          "rules": [
+            {
+              "inbound": "phone-tun",
+              "port": 53,
+              "action": "hijack-dns"
+            },
+            {
+              "ip_version": 6,
+              "action": "reject"
+            },
+            {
+              "inbound": "router-wg",
+              "action": "route",
+              "outbound": "phone-internet"
+            }
+          ],
+          "final": "router-wg",
+          "default_domain_resolver": "router-dns"
+        }
+      }
+    },
+    {
+      "name": "both-smaller-mtu-tun-conflicts",
+      "snapshot": {
+        "peer": {
+          "id": 22,
+          "interface": "wg1",
+          "enabled": "yes",
+          "comment": "nativelink:c901e6d2-8cb8-4ff4-b7e3-e17ada188bf5",
+          "exit_peer": "yes",
+          "native_role": "both",
+          "allowips": "198.18.0.2/32",
+          "peer_privatekey": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+          "peer_publickey": "c3TqhErklrE1g1Tm/31cmiuD7/ozVqWF2NNaV8Ue0Hg=",
+          "presharedkey": "",
+          "client_endpoint": "198.18.0.10",
+          "client_dns": "198.18.0.6",
+          "keepalive": 25,
+          "site_local": "",
+          "site_remote": "",
+          "endpoint": "",
+          "endpoint_port": ""
+        },
+        "iface": {
+          "id": 11,
+          "name": "wg1",
+          "enabled": "yes",
+          "interface": "auto",
+          "local_address": "198.18.0.6/24",
+          "local_listenport": 50001,
+          "local_publickey": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+          "local_privatekey": "SERVER_PRIVATE_SENTINEL",
+          "keepalive": 10,
+          "mtu": 1280
+        },
+        "keypair_valid": true
+      },
+      "config": {
+        "log": {
+          "level": "warn"
+        },
+        "dns": {
+          "servers": [
+            {
+              "type": "udp",
+              "tag": "router-dns",
+              "server": "198.18.0.6",
+              "detour": "router-wg"
+            }
+          ],
+          "strategy": "ipv4_only",
+          "final": "router-dns"
+        },
+        "inbounds": [
+          {
+            "type": "tun",
+            "tag": "phone-tun",
+            "mtu": 4064,
+            "address": [
+              "198.18.0.13/30",
+              "fdfe:dcba:9876::1/126"
+            ],
+            "auto_route": true,
+            "stack": "gvisor",
+            "route_exclude_address": [
+              "198.18.0.10/32"
+            ]
+          }
+        ],
+        "endpoints": [
+          {
+            "type": "wireguard",
+            "tag": "router-wg",
+            "system": false,
+            "mtu": 1280,
+            "address": [
+              "198.18.0.2/32"
+            ],
+            "private_key": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+            "peers": [
+              {
+                "address": "198.18.0.10",
+                "port": 50001,
+                "public_key": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+                "allowed_ips": [
+                  "0.0.0.0/0"
+                ],
+                "persistent_keepalive_interval": 25
+              }
+            ]
+          }
+        ],
+        "outbounds": [
+          {
+            "type": "direct",
+            "tag": "phone-internet"
+          }
+        ],
+        "route": {
+          "auto_detect_interface": true,
+          "rules": [
+            {
+              "inbound": "phone-tun",
+              "port": 53,
+              "action": "hijack-dns"
+            },
+            {
+              "ip_version": 6,
+              "action": "reject"
+            },
+            {
+              "inbound": "router-wg",
+              "action": "route",
+              "outbound": "phone-internet"
+            }
+          ],
+          "final": "router-wg",
+          "default_domain_resolver": "router-dns"
+        }
+      }
+    },
+    {
+      "name": "access-zero-keepalive-dns-fallback-psk",
+      "snapshot": {
+        "peer": {
+          "id": 22,
+          "interface": "wg1",
+          "enabled": "yes",
+          "comment": "nativelink:c901e6d2-8cb8-4ff4-b7e3-e17ada188bf5",
+          "exit_peer": "no",
+          "native_role": "access",
+          "allowips": "10.100.1.2/32",
+          "peer_privatekey": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+          "peer_publickey": "c3TqhErklrE1g1Tm/31cmiuD7/ozVqWF2NNaV8Ue0Hg=",
+          "presharedkey": "3Ol9vX/bMP9TFC+uDkLqjwUB3O8QsGAxakclyCAkx0E=",
+          "client_endpoint": "203.0.113.10",
+          "client_dns": "",
+          "keepalive": 0,
+          "site_local": "",
+          "site_remote": "",
+          "endpoint": "",
+          "endpoint_port": ""
+        },
+        "iface": {
+          "id": 11,
+          "name": "wg1",
+          "enabled": "yes",
+          "interface": "auto",
+          "local_address": "10.100.1.1/24",
+          "local_listenport": 50001,
+          "local_publickey": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+          "local_privatekey": "SERVER_PRIVATE_SENTINEL",
+          "keepalive": 10,
+          "mtu": 9000
+        },
+        "keypair_valid": true
+      },
+      "config": {
+        "log": {
+          "level": "warn"
+        },
+        "dns": {
+          "servers": [
+            {
+              "type": "udp",
+              "tag": "router-dns",
+              "server": "10.100.1.1",
+              "detour": "router-wg"
+            }
+          ],
+          "strategy": "ipv4_only",
+          "final": "router-dns"
+        },
+        "inbounds": [
+          {
+            "type": "tun",
+            "tag": "phone-tun",
+            "mtu": 4064,
+            "address": [
+              "198.18.0.1/30",
+              "fdfe:dcba:9876::1/126"
+            ],
+            "auto_route": true,
+            "stack": "gvisor",
+            "route_exclude_address": [
+              "203.0.113.10/32"
+            ]
+          }
+        ],
+        "endpoints": [
+          {
+            "type": "wireguard",
+            "tag": "router-wg",
+            "system": false,
+            "mtu": 1360,
+            "address": [
+              "10.100.1.2/32"
+            ],
+            "private_key": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+            "peers": [
+              {
+                "address": "203.0.113.10",
+                "port": 50001,
+                "public_key": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+                "allowed_ips": [
+                  "0.0.0.0/0"
+                ],
+                "persistent_keepalive_interval": 0,
+                "pre_shared_key": "3Ol9vX/bMP9TFC+uDkLqjwUB3O8QsGAxakclyCAkx0E="
+              }
+            ]
+          }
+        ],
+        "outbounds": [
+          {
+            "type": "direct",
+            "tag": "phone-internet"
+          }
+        ],
+        "route": {
+          "auto_detect_interface": true,
+          "rules": [
+            {
+              "inbound": "phone-tun",
+              "port": 53,
+              "action": "hijack-dns"
+            },
+            {
+              "ip_version": 6,
+              "action": "reject"
+            },
+            {
+              "inbound": "router-wg",
+              "action": "reject"
+            }
+          ],
+          "final": "router-wg",
+          "default_domain_resolver": "router-dns"
+        }
+      }
+    },
+    {
+      "name": "lend-default-mtu-bare-ip",
+      "snapshot": {
+        "peer": {
+          "id": 22,
+          "interface": "wg1",
+          "enabled": "yes",
+          "comment": "nativelink:c901e6d2-8cb8-4ff4-b7e3-e17ada188bf5",
+          "exit_peer": "yes",
+          "native_role": "lend",
+          "allowips": "10.100.1.2",
+          "peer_privatekey": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+          "peer_publickey": "c3TqhErklrE1g1Tm/31cmiuD7/ozVqWF2NNaV8Ue0Hg=",
+          "presharedkey": "",
+          "client_endpoint": "203.0.113.10",
+          "client_dns": "10.100.1.1",
+          "keepalive": 25,
+          "site_local": "",
+          "site_remote": "",
+          "endpoint": "",
+          "endpoint_port": ""
+        },
+        "iface": {
+          "id": 11,
+          "name": "wg1",
+          "enabled": "yes",
+          "interface": "auto",
+          "local_address": "10.100.1.1/24",
+          "local_listenport": 50001,
+          "local_publickey": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+          "local_privatekey": "SERVER_PRIVATE_SENTINEL",
+          "keepalive": 10,
+          "mtu": ""
+        },
+        "keypair_valid": true
+      },
+      "config": {
+        "log": {
+          "level": "warn"
+        },
+        "endpoints": [
+          {
+            "type": "wireguard",
+            "tag": "router-wg",
+            "system": false,
+            "mtu": 1360,
+            "address": [
+              "10.100.1.2/32"
+            ],
+            "private_key": "escjvvUgk4z5MyOJ89+spajgTuxEVv7m7NKoGhJCFu4=",
+            "peers": [
+              {
+                "address": "203.0.113.10",
+                "port": 50001,
+                "public_key": "yledSQKZh2kblU71dPjruGd1w3xXQvSXLEhNwupKPHw=",
+                "allowed_ips": [
+                  "0.0.0.0/0"
+                ],
+                "persistent_keepalive_interval": 25
+              }
+            ]
+          }
+        ],
+        "outbounds": [
+          {
+            "type": "direct",
+            "tag": "phone-internet"
+          }
+        ],
+        "route": {
+          "auto_detect_interface": true,
+          "rules": [
+            {
+              "ip_version": 6,
+              "action": "reject"
+            },
+            {
+              "inbound": "router-wg",
+              "action": "route",
+              "outbound": "phone-internet"
+            }
+          ],
+          "final": "phone-internet"
+        }
+      }
+    }
+  ]
+}

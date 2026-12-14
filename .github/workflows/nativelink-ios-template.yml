@@ -1,0 +1,72 @@
+name: NativeLink iOS template
+
+on:
+  push:
+    branches:
+      - nativelink/prebuilt-0.2.0
+    paths:
+      - nativelink/**
+      - .github/workflows/nativelink-ios-template.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nativelink-ios-template-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  unsigned-template:
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      PYTHONDONTWRITEBYTECODE: "1"
+      NATIVELINK_TEMPLATE_BUNDLE_ID: com.baby666666.nativelink
+    steps:
+      - name: Read the exact source commit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Select the pinned Go toolchain
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: "1.26.11"
+          cache: false
+      - name: Prepare fixed upstream inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 nativelink/mobile/build_mobile_template.py --platform ios --preflight-only
+          python3 nativelink/tools/prepare_mobile.py --platform ios --workdir "$RUNNER_TEMP/nativelink-inputs"
+      - name: Compile the reusable unsigned iOS template
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 nativelink/mobile/build_mobile_template.py \
+            --platform ios --source "$GITHUB_WORKSPACE/nativelink" \
+            --core "$RUNNER_TEMP/nativelink-inputs/core" \
+            --app "$RUNNER_TEMP/nativelink-inputs/ios" \
+            --output "$RUNNER_TEMP/nativelink-ios-build" \
+            --bundle-id "$NATIVELINK_TEMPLATE_BUNDLE_ID" \
+            2>&1 | tee "$RUNNER_TEMP/nativelink-ios-template-build.log"
+      - name: Retain unsigned template and its source binding
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: NativeLink-ios-template-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/nativelink-ios-build/NativeLink-ios-template.ipa
+            ${{ runner.temp }}/nativelink-ios-build/NativeLink-ios-template.json
+            ${{ runner.temp }}/nativelink-ios-build/TEMPLATE-BUILD.json
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: Retain the actual build log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: NativeLink-ios-template-log-${{ github.sha }}
+          path: ${{ runner.temp }}/nativelink-ios-template-build.log
+          if-no-files-found: ignore
+          retention-days: 1
